@@ -1,0 +1,45 @@
+{
+  "spec": 2,
+  "metadata": {
+    "name": "银铃",
+    "tips": "《末日铃兰》的蓝鲸小裁缝 —— Yes Steve Model 移植版\n网格面已烘焙为方块，不写入模组本体。"
+  },
+  "properties": {
+    "height_scale": 0.84,
+    "width_scale": 0.84,
+    "preview_animation": "idle",
+    "disable_preview_rotation": false,
+    "gui_no_lighting": false,
+    "default_texture": "银铃",
+    "render_layers_first": false,
+    "free": true,
+    "extra_animation": {
+      "walk": "走路",
+      "run": "跑步",
+      "mine": "采矿 · 银镐",
+      "hammer": "敲打 · 工锤",
+      "water": "浇水 · 提壶",
+      "sleep_in": "戴眼罩 · 入睡",
+      "sleep_breath": "熟睡 · 呼吸",
+      "idle_snack": "待机 · 尾巴掏零食",
+      "idle_nap": "待机 · 尾巴掏眼罩小憩",
+      "idle_book": "待机 · 手持黑色 Z 字书",
+      "idle_whale": "待机 · 尾巴放出与回收迷你蓝鲸",
+      "dance": "舞蹈 · DeepSeek 双人舞"
+    }
+  },
+  "files": {
+    "player": {
+      "model": {
+        "main": "models/main.json"
+      },
+      "animation": {
+        "main": "animations/main.animation.json",
+        "extra": "animations/extra.animation.json"
+      },
+      "texture": [
+        "textures/银铃.png"
+      ]
+    }
+  }
+}
