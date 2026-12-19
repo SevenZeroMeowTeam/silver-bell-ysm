@@ -14,10 +14,6 @@
     "render_layers_first": false,
     "free": true,
     "extra_animation": {
-      "walk": "走路",
-      "run": "跑步",
-      "mine": "采矿 · 银镐",
-      "hammer": "敲打 · 工锤",
       "water": "浇水 · 提壶",
       "sleep_in": "戴眼罩 · 入睡",
       "sleep_breath": "熟睡 · 呼吸",
@@ -31,12 +27,17 @@
   "files": {
     "player": {
       "model": {
-        "main": "models/main.json"
+        "main": "models/main.json",
+        "arm": "models/arm.json"
       },
       "animation": {
         "main": "animations/main.animation.json",
-        "extra": "animations/extra.animation.json"
+        "extra": "animations/extra.animation.json",
+        "arm": "animations/arm.animation.json"
       },
+      "animation_controllers": [
+        "controller/main.animation_controllers.json"
+      ],
       "texture": [
         "textures/银铃.png"
       ]

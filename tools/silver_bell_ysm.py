@@ -16,8 +16,22 @@ mesh 元素（脸片、眼片、迷你蓝鲸、服装）在 YSM 里会整体消�
   * 北面顶点表 [p3,p7,p5,p1] 与南面 [p8,p4,p2,p6] 的 UV 角点顺序不同，两面
     各写一份逐面 UV，保证两面贴图方向都与原 mesh 一致（YSM 默认双面渲染）。
 
-YSM 一个皮肤只认一张贴图，所以两张 256² 并成 1024×512 图集（2× 最近邻
-放大，tex1 整体右移 512），所有 UV 同步 ×2 并取整。
+YSM 一个皮肤只认一张贴图，所以两张 256² 并成 1024×512 图集（共用脸部、服装
+和色板区域保持 2× 最近邻；tex1 中 106×104 的迷你蓝鲸贴花单独用 Lanczos
+平滑放大，避免网格烘焙块采样时出现马赛克），所有 UV 同步 ×2 并取整。
+
+动画拆分为两部分：
+  * main.animation.json：自动播放的 idle / walk / run / mine / hammer，
+    以及供 post_swing 控制器引用的一次性 mine / hammer / attack 片段；
+  * extra.animation.json：只通过 YSM 轮盘选择的 8 段动作（浇水、睡眠、零食、
+    小憩、看书、鲸鱼、舞蹈等）。
+
+控制器 player.post_swing 在主手挥动原版镐子标签、模组铜镐或 YSM 的 :pickaxe
+分类时播放 mine，其余主手挥动（ysm.swinging / ysm.swinging_arm）播放 hammer。
+
+角色主模型拆出 YSM 标准的 LeftHandLocator / RightHandLocator 并单独导出
+models/arm.json 作为第一人称手臂模型；原「银镐」角色骨骼不再进入主模型，
+避免 YSM 在手持物定位骨上挂真实 ItemStack 时重复显示内置镐子。
 
 用法：
     py tools/silver_bell_ysm.py            # 生成模型包 + zip（自动 .bak）
@@ -27,6 +41,7 @@ import json
 import math
 import sys
 import zipfile
+from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 
@@ -40,8 +55,11 @@ PACK_DIR = ROOT / "art/ysm/silver_bell"
 ZIP_PATH = ROOT / "art/ysm/silver_bell.zip"
 MANIFEST_OUT = PACK_DIR / "ysm.json"
 MODEL_OUT = PACK_DIR / "models/main.json"
+ARM_MODEL_OUT = PACK_DIR / "models/arm.json"
+ARM_ANIM_OUT = PACK_DIR / "animations/arm.animation.json"
 ANIM_MAIN_OUT = PACK_DIR / "animations/main.animation.json"
 ANIM_EXTRA_OUT = PACK_DIR / "animations/extra.animation.json"
+CONTROLLER_OUT = PACK_DIR / "controller/main.animation_controllers.json"
 TEXTURE_OUT = PACK_DIR / "textures/银铃.png"
 
 ATLAS_W, ATLAS_H = 1024, 512
@@ -55,20 +73,51 @@ FIT_LIMIT = 0.4         # 烘焙后角点位移上限（单位）；0.4u ≈ 0.0
 MAX_UV_DEV = 96.0       # 逐顶点 UV 偏移上限（图集像素）；最差的是几片细长三角
 TARGET_HEIGHT = 1.894   # 成品高度（格）：默认 YSM 模型 43.3u × 0.7 的高度
 
-# YSM 状态机动画名 → 本模型的剪辑。缺省状态不播动画（静止姿态）。
-STATE_MAP = {
-    "idle": "idle_whale",
-    "walk": "walk",
-    "run": "run",
-    "sneak": "walk",
-    "sneaking": "idle_whale",
-    "sit": "idle_book",
-    "sleep": "sleep_breath",
-    "swim": "water",
-    "swing_hand": "hammer",
+YSM_BONE_NAMES = {
+    "left_wrist_retrieval": "LeftHandLocator",
+    "right_wrist_retrieval": "RightHandLocator",
+}
+
+ARM_BONES = {
+    "left_arm": ("LeftArm", None),
+    "left_forearm": ("LeftForeArm", "LeftArm"),
+    "LeftHandLocator": ("LeftHandLocator", "LeftForeArm"),
+    "right_arm": ("RightArm", None),
+    "right_forearm": ("RightForeArm", "RightArm"),
+    "RightHandLocator": ("RightHandLocator", "RightForeArm"),
 }
 
 ANIM_DISPLAY = {ascii_name: chinese for chinese, ascii_name in ANIM_NAMES.items()}
+AUTO_ANIMATION_ORDER = ("idle_whale", "walk", "run", "mine", "hammer")
+WHEEL_ANIMATIONS = tuple(
+    name for name in ANIM_DISPLAY if name not in {"walk", "run", "mine", "hammer"}
+)
+WHALE_TILE = (138, 4, 106, 104)
+WHALE_MESH_NAMES = {"小鲸鱼刺绣围裙", "蓝鲸弯尾", "鲸尾分叉鳍"}
+WHALE_UV_LIMIT = 2.0
+YSM_OMITTED_BONES = {"银镐"}
+
+
+def _ysm_bone_name(name):
+    return YSM_BONE_NAMES.get(name, name)
+
+
+def _remap_animation_bones(animations):
+    for animation in animations.values():
+        remapped = {}
+        for name, channels in animation["bones"].items():
+            target = _ysm_bone_name(name)
+            assert target not in remapped, f"重映射后骨骼名重复: {target}"
+            remapped[target] = channels
+        animation["bones"] = remapped
+
+
+def _uv_summary(values):
+    if not values:
+        return "无"
+    ordered = sorted(values)
+    p95 = ordered[math.ceil(len(ordered) * 0.95) - 1]
+    return f"max={ordered[-1]:.1f}px p95={p95:.1f}px avg={sum(values) / len(values):.1f}px n={len(values)}"
 
 
 def _sub(a, b):
@@ -281,7 +330,7 @@ def _model_bounds(model):
     return min(xs), max(xs), min(ys), max(ys), min(zs), max(zs)
 
 
-def build_geometry(model):
+def build_geometry(model, diagnostics=None):
     groups = {g["uuid"]: g for g in model["groups"]}
     elements = {e["uuid"]: e for e in model["elements"]}
     parent = {}
@@ -310,9 +359,12 @@ def build_geometry(model):
         if kind != "group":
             continue
         group = groups[uuid]
-        bone = {"name": group["name"], "pivot": bedrock_pivot(group["origin"])}
+        if group["name"] in YSM_OMITTED_BONES:
+            continue
+        bone = {"name": _ysm_bone_name(group["name"]),
+                "pivot": bedrock_pivot(group["origin"])}
         if parent[uuid] is not None:
-            bone["parent"] = groups[parent[uuid]]["name"]
+            bone["parent"] = _ysm_bone_name(groups[parent[uuid]]["name"])
         if any(abs(v) > 1e-6 for v in group["rotation"]):
             bone["rotation"] = bedrock_rotation(group["rotation"])
 
@@ -347,7 +399,7 @@ def build_geometry(model):
             if element.get("type") != "mesh":
                 continue
             ox, oy, oz = (float(v) for v in element.get("origin", (0, 0, 0)))
-            for face in element["faces"].values():
+            for face_index, (face_name, face) in enumerate(element["faces"].items()):
                 texture = int(face.get("texture", 0))
                 assert texture in (0, 1), f"网格使用了第 {texture} 张贴图"
                 points, uvs = [], []
@@ -360,17 +412,24 @@ def build_geometry(model):
                 sink = 0.0
                 if not four:
                     assert len(points) == 3, f"网格面顶点数 {len(points)}"
-                    points.append(points[2])
-                    uvs.append(uvs[2])
                     sink = MESH_THICKNESS
                     stats["tri"] += 1
                 spread = max(
                     _len(_cross(_sub(points[j], points[i]), _sub(points[k], points[i])))
-                    for i, j, k in ((0, 1, 2), (0, 2, 3), (1, 2, 3), (0, 1, 3)))
+                    for i, j, k in ((0, 1, 2), (0, 2, 3), (1, 2, 3), (0, 1, 3))
+                    if i < len(points) and j < len(points) and k < len(points))
                 if spread < DEGENERATE_CROSS:
                     stats["degenerate"] += 1
                     continue
-                cube, approx, fit, dev = bake_quad(points, uvs, texture, sink, quad=four)
+
+                if not four:
+                    points.append(points[2])
+                    uvs.append(uvs[2])
+                cube, approx, fit, dev = bake_quad(
+                    points, uvs, texture, sink, quad=four)
+                if diagnostics is not None and cube is not None:
+                    record = diagnostics.setdefault(group["name"], [])
+                    record.append((element["name"], face_index, face_name, dev))
                 if cube is None:
                     stats["degenerate"] += 1
                     continue
@@ -411,8 +470,17 @@ def build_atlas(model):
     for index in range(2):
         image = Image.open(BytesIO(decode_texture(model, index))).convert("RGBA")
         assert image.size == (res, res), f"内嵌贴图 {index} 尺寸 {image.size}"
-        atlas.paste(image.resize((res * 2, res * 2), Image.NEAREST),
-                    (index * TEX_OFFSET, 0))
+        enlarged = image.resize((res * 2, res * 2), Image.Resampling.NEAREST)
+        if index == 1:
+            x, y, width, height = WHALE_TILE
+            tile = image.crop((x, y, x + width, y + height))
+            mask = tile.getchannel("A")
+            rgb = tile.convert("RGB").resize(
+                (width * 2, height * 2), Image.Resampling.LANCZOS)
+            alpha = mask.resize((width * 2, height * 2), Image.Resampling.LANCZOS)
+            smooth = Image.merge("RGBA", (*rgb.split(), alpha))
+            enlarged.paste(smooth, (x * 2, y * 2))
+        atlas.paste(enlarged, (index * TEX_OFFSET, 0))
     buffer = BytesIO()
     atlas.save(buffer, format="PNG")
     return buffer.getvalue()
@@ -443,11 +511,63 @@ def validate(geometry, anims, stats):
                 assert du != 0 and dv != 0, f"{bone['name']}/{face} 零尺寸 UV"
     for name, anim in anims.items():
         for bone in anim["bones"]:
-            assert bone in name_set, f"{name} 引用未知骨骼 {bone}"
+            assert bone in name_set or bone in YSM_OMITTED_BONES, \
+                f"{name} 引用未知骨骼 {bone}"
     assert 0.0 <= stats["approx"] < FIT_LIMIT, f"四边形平行四边形误差过大 {stats['approx']}"
     assert 0.0 <= stats["fit"] < FIT_LIMIT, f"角点拟合残差过大 {stats['fit']}"
     assert 0.0 <= stats["uv_dev"] < MAX_UV_DEV, f"顶点贴图偏移过大 {stats['uv_dev']:.1f}px"
     return cubes
+
+
+def build_swing_controller():
+    return {
+        "format_version": "1.19.0",
+        "animation_controllers": {
+            "player.post_swing": {
+                "states": {
+                    "default": {
+                        "animations": ["empty"],
+                        "transitions": [
+                            {"mine": "ctrl.swing('mainhand', '#minecraft:pickaxes') || ctrl.swing('mainhand', ':pickaxe') || ctrl.swing('mainhand', '$apocalypse_zombies:copper_pickaxe')"},
+                            {"attack": "ysm.swinging && ysm.swinging_arm == 0"},
+                        ],
+                    },
+                    "mine": {
+                        "animations": ["mine"],
+                        "transitions": [{"default": "q.all_animations_finished"}],
+                        "blend_transition": 0.05,
+                    },
+                    "attack": {
+                        "animations": ["hammer"],
+                        "transitions": [{"default": "q.all_animations_finished"}],
+                        "blend_transition": 0.05,
+                    },
+                },
+            },
+        },
+    }
+
+
+def validate_controller(controller, animation_names):
+    controllers = controller["animation_controllers"]
+    assert set(controllers) == {"player.post_swing"}, "挥手控制器集合不正确"
+    states = controllers["player.post_swing"]["states"]
+    assert set(states) == {"default", "mine", "attack"}, "挥手控制器状态不正确"
+    for state_name, state in states.items():
+        assert set(state.get("animations", [])) <= animation_names, \
+            f"{state_name} 控制器引用了未定义的动画"
+    transitions = states["default"].get("transitions", [])
+    assert [next(iter(entry)) for entry in transitions] == ["mine", "attack"], \
+        "镐子挖掘必须先于通用攻击匹配"
+    assert ("#minecraft:pickaxes" in transitions[0]["mine"]
+            and ":pickaxe" in transitions[0]["mine"]
+            and "$apocalypse_zombies:copper_pickaxe" in transitions[0]["mine"]), \
+        "挖掘状态必须覆盖原版镐子标签、YSM 镐分类和模组铜镐"
+    assert "ctrl.swing('mainhand'" in transitions[0]["mine"], \
+        "挖掘状态必须检测主手挥动"
+    assert ("ysm.swinging" in transitions[1]["attack"]
+            and "ysm.swinging_arm" in transitions[1]["attack"]), \
+        "通用攻击状态必须检测玩家主手挥动"
 
 
 def build_manifest(anims, height_scale):
@@ -467,18 +587,51 @@ def build_manifest(anims, height_scale):
             "default_texture": "银铃",
             "render_layers_first": False,
             "free": True,
-            "extra_animation": {name: ANIM_DISPLAY[name] for name in anims},
+            "extra_animation": {name: ANIM_DISPLAY[name] for name in WHEEL_ANIMATIONS},
         },
         "files": {
             "player": {
-                "model": {"main": "models/main.json"},
+                "model": {"main": "models/main.json", "arm": "models/arm.json"},
                 "animation": {
                     "main": "animations/main.animation.json",
                     "extra": "animations/extra.animation.json",
+                    "arm": "animations/arm.animation.json",
                 },
+                "animation_controllers": ["controller/main.animation_controllers.json"],
                 "texture": ["textures/银铃.png"],
             },
         },
+    }
+
+
+def build_arm_geometry(geometry):
+    """Extract the first-person arm rig using YSM's conventional bone names."""
+    source = geometry["minecraft:geometry"][0]
+    bones = []
+    for bone in source["bones"]:
+        mapped = ARM_BONES.get(_ysm_bone_name(bone["name"]))
+        if mapped is None:
+            continue
+        name, parent = mapped
+        arm_bone = deepcopy(bone)
+        arm_bone["name"] = name
+        arm_bone.pop("parent", None)
+        arm_bone.pop("rotation", None)
+        if parent:
+            arm_bone["parent"] = parent
+        bones.append(arm_bone)
+
+    assert {bone["name"] for bone in bones} == {name for name, _ in ARM_BONES.values()}, \
+        "第一人称手臂骨骼不完整"
+    return {
+        "format_version": "1.12.0",
+        "minecraft:geometry": [{
+            "description": {
+                **source["description"],
+                "identifier": "geometry.silver_bell_arm",
+            },
+            "bones": bones,
+        }],
     }
 
 
@@ -498,27 +651,69 @@ def main():
     assert len(model["textures"]) == 2, "预期两张内嵌贴图"
 
     built = build_animations(model)["animations"]
-    missing = [clip for clip in STATE_MAP.values() if clip not in built]
-    assert not missing, f"状态映射引用了不存在的剪辑：{missing}"
-    main_anims = {"format_version": "1.8.0",
-                  "animations": {state: built[clip] for state, clip in STATE_MAP.items()}}
-    extra_anims = {"format_version": "1.8.0", "animations": built}
+    _remap_animation_bones(built)
+    main_clips = {
+        name: deepcopy(built[name])
+        for name in AUTO_ANIMATION_ORDER
+    }
+    main_clips["idle"] = main_clips.pop("idle_whale")
+    main_clips["walk"] = deepcopy(built["walk"])
+    main_clips["run"] = deepcopy(built["run"])
+    main_clips["attack"] = deepcopy(main_clips["hammer"])
+    main_clips["mine"]["loop"] = False
+    main_clips["hammer"]["loop"] = False
+    main_clips["attack"]["loop"] = False
+    main_clips["empty"] = {"loop": True, "animation_length": 1.0}
+    extra_clips = {
+        name: deepcopy(built[name])
+        for name in WHEEL_ANIMATIONS
+    }
+    main_anims = {"format_version": "1.8.0", "animations": main_clips}
+    extra_anims = {"format_version": "1.8.0", "animations": extra_clips}
+    controller = build_swing_controller()
+    validate_controller(controller, set(main_clips))
 
-    geometry, stats, height_blocks = build_geometry(model)
+    uv_diagnostics = {}
+    geometry, stats, height_blocks = build_geometry(model, uv_diagnostics)
     cubes = validate(geometry, built, stats)
     assert cubes == stats["cubes"] + stats["mesh_cubes"], "方块统计不一致"
+    arm_geometry = build_arm_geometry(geometry)
+    bone_names = {bone["name"] for bone in geometry["minecraft:geometry"][0]["bones"]}
+    assert {"LeftHandLocator", "RightHandLocator"} <= bone_names, \
+        "主模型缺少 YSM 手持物定位骨骼"
+    whale_records, other_records = [], []
+    whale_faces = []
+    for group_name, records in uv_diagnostics.items():
+        for element_name, face_index, face_name, dev in records:
+            is_whale = "迷你蓝鲸" in group_name or "迷你蓝鲸" in element_name
+            is_whale_mesh = element_name in WHALE_MESH_NAMES
+            (whale_records if is_whale_mesh else other_records).append(dev)
+            if is_whale:
+                whale_faces.append((dev, group_name, element_name, face_index, face_name))
+    print(f"UV 偏差迷你蓝鲸: {_uv_summary(whale_records)}")
+    print(f"UV 偏差其他网格: {_uv_summary(other_records)}")
+    whale_uv_max = max(whale_records, default=0.0)
+    assert whale_uv_max <= WHALE_UV_LIMIT, \
+        f"迷你蓝鲸 UV 偏差过大: {whale_uv_max:.1f}px"
+    for dev, group_name, element_name, face_index, face_name in sorted(whale_faces, reverse=True)[:12]:
+        print(f"  鲸体高偏差 {dev:.1f}px: {group_name}/{element_name}/{face_index}:{face_name}")
 
     height_scale = round(TARGET_HEIGHT / height_blocks, 2)
-    manifest = build_manifest(built, height_scale)
+    manifest = build_manifest(extra_clips, height_scale)
     texture = build_atlas(model)
 
     files = [
         ("ysm.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"),
         ("models/main.json", json.dumps(geometry, ensure_ascii=False, separators=(",", ":"))),
+        ("models/arm.json", json.dumps(arm_geometry, ensure_ascii=False, separators=(",", ":"))),
         ("animations/main.animation.json",
          json.dumps(main_anims, ensure_ascii=False, separators=(",", ":"))),
         ("animations/extra.animation.json",
          json.dumps(extra_anims, ensure_ascii=False, separators=(",", ":"))),
+        ("animations/arm.animation.json",
+         json.dumps({"format_version": "1.8.0", "animations": {}}, separators=(",", ":"))),
+        ("controller/main.animation_controllers.json",
+         json.dumps(controller, ensure_ascii=False, separators=(",", ":"))),
         ("textures/银铃.png", texture),
     ]
     archive = build_zip(files)
@@ -530,11 +725,13 @@ def main():
           f"tex1 面 {stats['tex1']}；顶点 UV 偏移 ≤{stats['uv_dev']:.1f}px / "
           f"平行四边形误差 {stats['approx']:.4f} 单位 / 角点残差 {stats['fit']:.4f} 单位")
     print(f"模型高 {height_blocks:.3f} 格 → height_scale {height_scale}；"
-          f"图集 {ATLAS_W}x{ATLAS_H}；动画 {len(built)} 段（状态映射 {len(STATE_MAP)} 条）")
+          f"图集 {ATLAS_W}x{ATLAS_H}；自动 idle/walk/run/mine/hammer；轮盘 {len(extra_clips)} 段")
 
     outputs = ((MANIFEST_OUT, files[0][1]), (MODEL_OUT, files[1][1]),
-               (ANIM_MAIN_OUT, files[2][1]), (ANIM_EXTRA_OUT, files[3][1]),
-               (TEXTURE_OUT, files[4][1]), (ZIP_PATH, archive))
+               (ARM_MODEL_OUT, files[2][1]), (ANIM_MAIN_OUT, files[3][1]),
+               (ANIM_EXTRA_OUT, files[4][1]), (ARM_ANIM_OUT, files[5][1]),
+               (CONTROLLER_OUT, files[6][1]), (TEXTURE_OUT, files[7][1]),
+               (ZIP_PATH, archive))
     if check:
         failures = []
         for path, expected in outputs:
