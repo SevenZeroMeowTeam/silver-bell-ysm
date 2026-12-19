@@ -8,6 +8,10 @@ mesh 元素（脸片、眼片、迷你蓝鲸、服装）在 YSM 里会整体消�
   * 四边形取一个循环起点，让四个 UV 尽量落在轴对齐矩形的四个角上；
   * 四边形 → 局部盒：X 轴 = q1-q0、Y 轴 = q0-q3、Z 轴 = X×Y（模型里所有
     网格面的绕序法线都是 -Z，即 Z 指向模型内侧），Z 向厚 0.1 单位；
+  * 例外是「迷你蓝鲸」：4180 片像素面片，骨骼「迷你蓝鲸 · 总控」在 idle 里会
+    放大到 ~31 倍（dance 里 ~45 倍），0.1 厚的块放大后每片 3 单位厚、两面错开
+    ±1.5 单位，整只鲸直接碎成马赛克；这些骨骼改用纸片厚度 WHALE_THICKNESS =
+    0.01（放大后 0.31~0.45 单位），还原清晰的像素小人；
   * 三角面没有对应的原语，只能补成「占一半的平行四边形」，多出的半边一定
     压在邻面上；把整块沿 +Z 沉进去一个厚度，让它确定性地输给正常四边形，
     三角面之间只会有近乎同纹理的抢深度；
@@ -20,11 +24,23 @@ YSM 一个皮肤只认一张贴图，所以两张 256² 并成 1024×512 图集�
 和色板区域保持 2× 最近邻；tex1 中 106×104 的迷你蓝鲸贴花单独用 Lanczos
 平滑放大，避免网格烘焙块采样时出现马赛克），所有 UV 同步 ×2 并取整。
 
-动画拆分为两部分：
+动画拆分为四部分：
   * main.animation.json：自动播放的 idle / walk / run / mine / hammer，
     以及供 post_swing 控制器引用的一次性 mine / hammer / attack 片段；
   * extra.animation.json：只通过 YSM 轮盘选择的 8 段动作（浇水、睡眠、零食、
-    小憩、看书、鲸鱼、舞蹈等）。
+    小憩、看书、鲸鱼、舞蹈等）；
+  * arm.animation.json：YSM 内置默认模型（CC0）的手持条件动作（hold / use /
+    swing 主手与副手，含各物品分类与 $命名空间:物品 精确匹配），第一人称手臂与
+    第三人称主模型共用；只依赖 YSM 标准骨骼名，原样放入包内；
+  * tac.animation.json：同一来源的 TaCZ / Superb Warfare 第三人称枪械动作
+    （tac:hold / aim / reload / run / climb / melee 等），由 YSM 2.6.5 在检测到
+    这两个模组时自动驱动。
+
+为了让 arm / tac 动作原样生效，主模型骨骼按 YSM 默认骨架命名：root → Root、
+body → UpperBody、head → Head、left_arm → LeftArm、left_forearm → LeftForeArm、
+left_leg/shin/foot → LeftLeg/LeftLowerLeg/LeftFoot（右侧同理），并在中间补上
+零方块的传力空骨 MAllBody / AllBody / UpBody / DownBody / AllHead / Arm /
+LeftHand / RightHand；bbmodel 自带的 idle/walk/run 等动画同步改写到新名字。
 
 控制器 player.post_swing 在主手挥动原版镐子标签、模组铜镐或 YSM 的 :pickaxe
 分类时播放 mine，其余主手挥动（ysm.swinging / ysm.swinging_arm）播放 hammer。
@@ -59,13 +75,23 @@ ARM_MODEL_OUT = PACK_DIR / "models/arm.json"
 ARM_ANIM_OUT = PACK_DIR / "animations/arm.animation.json"
 ANIM_MAIN_OUT = PACK_DIR / "animations/main.animation.json"
 ANIM_EXTRA_OUT = PACK_DIR / "animations/extra.animation.json"
+TAC_ANIM_OUT = PACK_DIR / "animations/tac.animation.json"
 CONTROLLER_OUT = PACK_DIR / "controller/main.animation_controllers.json"
 TEXTURE_OUT = PACK_DIR / "textures/银铃.png"
+# 取自 YSM 2.6.5 内置默认模型（ysm.json license: CC 0），按原字节放进包里。
+ARM_TEMPLATE = ROOT / "tools/ysm_default/arm.animation.json"
+TAC_TEMPLATE = ROOT / "tools/ysm_default/tac.animation.json"
 
 ATLAS_W, ATLAS_H = 1024, 512
 TEX_SCALE = 2           # 256² → 512²，两图并排
 TEX_OFFSET = 512        # tex1 在图集里的横向偏移
 MESH_THICKNESS = 0.1    # 网格面烘焙厚度（单位，1/160 格）
+# 迷你蓝鲸在 idle 里经「迷你蓝鲸 · 总控」放大 ~31 倍：0.1 厚块放大后每片 3 单位厚，
+# 前后两面错开 ±1.5 单位，像素面片碎成马赛克。鲸体单独用纸片厚度。
+WHALE_GROUP_MARK = "迷你蓝鲸"
+WHALE_THICKNESS = 0.01  # 0.01 × 45.16 ≈ 0.45 单位
+WHALE_SCALE_PEAK = 45.16  # dance 里「迷你蓝鲸 · 总控」scale 峰值（idle 为 31.35）
+WHALE_PEAK_THICKNESS = 0.5  # 鲸体放大后的有效厚度上限（单位）
 # 与 mod 网格层同一判据：三角化后最大叉积长度（块²）仍小于 1e-9 的面跳过；
 # 本工具坐标是模型单位（1 格 = 16 单位），叉积长度要乘 16²。
 DEGENERATE_CROSS = 1e-9 * 16 * 16
@@ -73,18 +99,76 @@ FIT_LIMIT = 0.4         # 烘焙后角点位移上限（单位）；0.4u ≈ 0.0
 MAX_UV_DEV = 96.0       # 逐顶点 UV 偏移上限（图集像素）；最差的是几片细长三角
 TARGET_HEIGHT = 1.894   # 成品高度（格）：默认 YSM 模型 43.3u × 0.7 的高度
 
+# bbmodel 骨骼名 → YSM 默认骨架名（内置 arm / tac 动画按这套名字写通道）。
+# 未列出的骨骼（裙摆、尾巴、迷你蓝鲸、道具等）保持原名。
 YSM_BONE_NAMES = {
+    "root": "Root",
+    "body": "UpperBody",
+    "head": "Head",
+    "left_arm": "LeftArm",
+    "left_forearm": "LeftForeArm",
     "left_wrist_retrieval": "LeftHandLocator",
+    "right_arm": "RightArm",
+    "right_forearm": "RightForeArm",
     "right_wrist_retrieval": "RightHandLocator",
+    "left_leg": "LeftLeg",
+    "left_shin": "LeftLowerLeg",
+    "left_foot": "LeftFoot",
+    "right_leg": "RightLeg",
+    "right_shin": "RightLowerLeg",
+    "right_foot": "RightFoot",
+}
+
+# 默认骨架里位于这些骨骼上方的传力空骨（零方块、同 pivot，静止时不影响外观）。
+# (骨骼名, 父骨骼, pivot 参考：骨骼名或 (左, 右) 取中点)
+YSM_PASS_THROUGH_BONES = (
+    ("MAllBody", "Root", "UpperBody"),
+    ("AllBody", "MAllBody", "UpperBody"),
+    ("UpBody", "AllBody", "UpperBody"),
+    ("DownBody", "AllBody", "UpperBody"),
+    ("AllHead", "UpperBody", "Head"),
+    ("Arm", "UpperBody", ("LeftArm", "RightArm")),
+    ("LeftHand", "LeftForeArm", "LeftHandLocator"),
+    ("RightHand", "RightForeArm", "RightHandLocator"),
+)
+
+YSM_SKELETON_PARENTS = {
+    "UpperBody": "UpBody",
+    "Head": "AllHead",
+    "LeftArm": "Arm",
+    "RightArm": "Arm",
+    "LeftLeg": "DownBody",
+    "RightLeg": "DownBody",
+    "LeftHandLocator": "LeftHand",
+    "RightHandLocator": "RightHand",
 }
 
 ARM_BONES = {
-    "left_arm": ("LeftArm", None),
-    "left_forearm": ("LeftForeArm", "LeftArm"),
+    "LeftArm": ("LeftArm", None),
+    "LeftForeArm": ("LeftForeArm", "LeftArm"),
     "LeftHandLocator": ("LeftHandLocator", "LeftForeArm"),
-    "right_arm": ("RightArm", None),
-    "right_forearm": ("RightForeArm", "RightArm"),
+    "RightArm": ("RightArm", None),
+    "RightForeArm": ("RightForeArm", "RightArm"),
     "RightHandLocator": ("RightHandLocator", "RightForeArm"),
+}
+
+# 模板里引用、但银铃模型没有的 YSM 默认专属骨骼（脸骨 / 头发 / 内置枪模等），
+# 校验时允许存在（YSM 对缺失骨骼的通道直接忽略）。
+ARM_TEMPLATE_EXTRA_BONES = {
+    "RightEyebrow", "LeftEyebrow", "RightEyelid", "LeftEyelid",
+    "RightPupil", "LeftPupil",
+}
+TAC_TEMPLATE_EXTRA_BONES = {"long_h1", "LongHead", "ak47", "g17", "rpg7", "LongHair"}
+ARM_TEMPLATE_REQUIRED = {
+    "hold_mainhand:empty", "hold_offhand:empty", "hold_mainhand:sword",
+    "hold_offhand:sword", "use_mainhand:eat", "use_offhand:eat",
+    "use_mainhand:drink", "use_offhand:drink", "use_mainhand:spyglass",
+    "use_offhand:spyglass", "hold_offhand:shield", "use_offhand:bow",
+}
+TAC_TEMPLATE_REQUIRED = {
+    "tac:idle", "tac:run", "tac:hold:rifle", "tac:aim:rifle",
+    "tac:reload:rifle", "tac:hold:pistol", "tac:aim:pistol",
+    "tac:hold:rpg", "tac:aim:rpg", "tac:mainhand:grenade",
 }
 
 ANIM_DISPLAY = {ascii_name: chinese for chinese, ascii_name in ANIM_NAMES.items()}
@@ -213,7 +297,7 @@ def _euler_rotation(x_axis, y_axis, z_axis):
     return [fnum(-math.degrees(a)), fnum(-math.degrees(b)), fnum(math.degrees(c))]
 
 
-def _bake_candidate(start, points, uvs, texture, sink, quad):
+def _bake_candidate(start, points, uvs, texture, sink, quad, thickness):
     """按某个循环起点烘一个盒面，返回 (cube, approx, fit, far, dev)；无效起点返回 None。
 
     fit  = 北面三个真实角相对原网格顶点的最大位移（模型单位）；
@@ -239,7 +323,7 @@ def _bake_candidate(start, points, uvs, texture, sink, quad):
     approx = _len(_sub(q[2], _add(q[3], _mul(x_axis, sx))))
     cube = {
         "origin": [fnum(-(corner[0] + sx)), fnum(corner[1]), fnum(corner[2])],
-        "size": [fnum(sx), fnum(sy), MESH_THICKNESS],
+        "size": [fnum(sx), fnum(sy), fnum(thickness)],
         "pivot": [fnum(-corner[0]), fnum(corner[1]), fnum(corner[2])],
         "rotation": _euler_rotation(x_axis, y_axis, z_axis),
         "uv": _quad_uv(t, texture),
@@ -253,7 +337,7 @@ def _bake_candidate(start, points, uvs, texture, sink, quad):
     return cube, approx, fit, far, dev
 
 
-def bake_quad(points, uvs, texture, sink=0.0, quad=True):
+def bake_quad(points, uvs, texture, sink=0.0, quad=True, thickness=MESH_THICKNESS):
     """网格面（单位坐标 + 像素 UV）→ 单面薄方块，返回 (cube, approx, fit, dev)。
 
     刚性矩形只能近似还原剪切过的面，起点要同时照顾几何和贴图：1 单位误差
@@ -265,7 +349,7 @@ def bake_quad(points, uvs, texture, sink=0.0, quad=True):
     """
     best = None
     for start in range(4):
-        candidate = _bake_candidate(start, points, uvs, texture, sink, quad)
+        candidate = _bake_candidate(start, points, uvs, texture, sink, quad, thickness)
         if candidate is None:
             continue
         score = candidate[2] * 32.0 + candidate[4]
@@ -353,7 +437,7 @@ def build_geometry(model, diagnostics=None):
     walk(model["outliner"][0], None)
 
     stats = {"cubes": 0, "mesh_cubes": 0, "tex1": 0, "tri": 0,
-             "degenerate": 0, "approx": 0.0, "fit": 0.0, "uv_dev": 0.0}
+             "whale_cubes": 0, "degenerate": 0, "approx": 0.0, "fit": 0.0, "uv_dev": 0.0}
     bones = []
     for kind, uuid in order:
         if kind != "group":
@@ -394,6 +478,8 @@ def build_geometry(model, diagnostics=None):
             cubes.append(cube)
             stats["cubes"] += 1
 
+        whale_group = WHALE_GROUP_MARK in group["name"]
+        thickness = WHALE_THICKNESS if whale_group else MESH_THICKNESS
         for element_uuid in by_bone.get(uuid, []):
             element = elements[element_uuid]
             if element.get("type") != "mesh":
@@ -412,7 +498,7 @@ def build_geometry(model, diagnostics=None):
                 sink = 0.0
                 if not four:
                     assert len(points) == 3, f"网格面顶点数 {len(points)}"
-                    sink = MESH_THICKNESS
+                    sink = thickness
                     stats["tri"] += 1
                 spread = max(
                     _len(_cross(_sub(points[j], points[i]), _sub(points[k], points[i])))
@@ -426,7 +512,7 @@ def build_geometry(model, diagnostics=None):
                     points.append(points[2])
                     uvs.append(uvs[2])
                 cube, approx, fit, dev = bake_quad(
-                    points, uvs, texture, sink, quad=four)
+                    points, uvs, texture, sink, quad=four, thickness=thickness)
                 if diagnostics is not None and cube is not None:
                     record = diagnostics.setdefault(group["name"], [])
                     record.append((element["name"], face_index, face_name, dev))
@@ -434,6 +520,7 @@ def build_geometry(model, diagnostics=None):
                     stats["degenerate"] += 1
                     continue
                 stats["mesh_cubes"] += 1
+                stats["whale_cubes"] += 1 if whale_group else 0
                 stats["tex1"] += 1 if texture else 0
                 stats["fit"] = max(stats["fit"], fit)
                 stats["uv_dev"] = max(stats["uv_dev"], dev)
@@ -461,6 +548,80 @@ def build_geometry(model, diagnostics=None):
         }],
     }
     return geometry, stats, (ymax - ymin) / 16.0
+
+
+def restructure_ysm_skeleton(geometry):
+    """把主模型骨架接到 YSM 默认骨架上，供 arm / tac 动画原样驱动。
+
+    只在已有骨骼之间插入零方块、零旋转的传力空骨并改写 parent，不移动任何方块，
+    静止姿态与改名前完全一致。
+    """
+    bones = geometry["minecraft:geometry"][0]["bones"]
+    by_name = {bone["name"]: bone for bone in bones}
+    for name in YSM_SKELETON_PARENTS:
+        assert name in by_name, f"缺少待挂接的骨骼 {name}"
+    for bone in bones:
+        if bone["name"] in YSM_SKELETON_PARENTS:
+            bone["parent"] = YSM_SKELETON_PARENTS[bone["name"]]
+    for name, parent, ref in YSM_PASS_THROUGH_BONES:
+        assert name not in by_name, f"传力空骨 {name} 与已有骨骼重名"
+        assert parent in by_name or parent in {n for n, _, _ in YSM_PASS_THROUGH_BONES}, \
+            f"传力空骨 {name} 的父骨骼 {parent} 不存在"
+        if isinstance(ref, tuple):
+            a, b = by_name[ref[0]]["pivot"], by_name[ref[1]]["pivot"]
+            pivot = [fnum((a[i] + b[i]) / 2.0) for i in range(3)]
+        else:
+            pivot = list(by_name[ref]["pivot"])
+        bones.append({"name": name, "parent": parent, "pivot": pivot})
+
+
+def load_template(path, extra_bones, required, bone_names):
+    """读取 YSM 默认动作模板并核对骨骼名/必备条目，返回原字节。"""
+    data = path.read_bytes()
+    document = json.loads(data.decode("utf-8"))
+    assert document.get("format_version") == "1.8.0", f"{path.name} format_version 异常"
+    anims = document["animations"]
+    missing = required - set(anims)
+    assert not missing, f"{path.name} 缺少必备动画: {sorted(missing)}"
+    used = set()
+    for name, anim in anims.items():
+        used |= set(anim.get("bones", {}))
+    unknown = used - bone_names - extra_bones
+    assert not unknown, f"{path.name} 引用了未知骨骼: {sorted(unknown)}"
+    return data
+
+
+def _keyframe_vectors(value):
+    """收集 bbmodel 关键帧向量：兼容 {"vector":[...]}、{t: {...}}、纯列表与标量。"""
+    if isinstance(value, dict):
+        if "vector" in value:
+            return [value["vector"]]
+        if "post" in value or "pre" in value:
+            return [value[k] for k in ("pre", "post") if k in value]
+        result = []
+        for item in value.values():
+            result.extend(_keyframe_vectors(item))
+        return result
+    if isinstance(value, list):
+        if value and all(isinstance(v, (int, float)) for v in value):
+            return [value]
+        result = []
+        for item in value:
+            result.extend(_keyframe_vectors(item))
+        return result
+    return []
+
+
+def whale_scale_peak(animations):
+    """迷你蓝鲸相关骨骼在所有动画里的 scale 峰值（含关键帧）。"""
+    peak = 0.0
+    for anim in animations.values():
+        for name, channels in anim.get("bones", {}).items():
+            if WHALE_GROUP_MARK not in name or "scale" not in channels:
+                continue
+            for vector in _keyframe_vectors(channels["scale"]):
+                peak = max(peak, *(abs(float(v)) for v in vector))
+    return peak
 
 
 def build_atlas(model):
@@ -495,8 +656,12 @@ def validate(geometry, anims, stats):
     for bone in bones:
         assert bone.get("parent") is None or bone["parent"] in name_set, \
             f"{bone['name']} 父骨骼缺失"
+        whale_bone = WHALE_GROUP_MARK in bone["name"]
         for cube in bone.get("cubes", []):
             cubes += 1
+            if whale_bone:
+                assert cube["size"][2] == fnum(WHALE_THICKNESS), \
+                    f"{bone['name']} 鲸体方块厚度 {cube['size'][2]} 不是 {WHALE_THICKNESS}"
             if "rotation" in cube:
                 assert "pivot" in cube, f"{bone['name']} 旋转块缺 pivot"
             for face, data in cube["uv"].items():
@@ -596,6 +761,7 @@ def build_manifest(anims, height_scale):
                     "main": "animations/main.animation.json",
                     "extra": "animations/extra.animation.json",
                     "arm": "animations/arm.animation.json",
+                    "tac": "animations/tac.animation.json",
                 },
                 "animation_controllers": ["controller/main.animation_controllers.json"],
                 "texture": ["textures/银铃.png"],
@@ -605,11 +771,15 @@ def build_manifest(anims, height_scale):
 
 
 def build_arm_geometry(geometry):
-    """Extract the first-person arm rig using YSM's conventional bone names."""
+    """Extract the first-person arm rig: the 6 YSM conventional arm bones.
+
+    主模型里 LeftForeArm → LeftHand → LeftHandLocator，第一人称手臂模型按 YSM 默认
+    结构拍平成 LeftForeArm → LeftHandLocator（手部方块本来就挂在这个骨上）。
+    """
     source = geometry["minecraft:geometry"][0]
     bones = []
     for bone in source["bones"]:
-        mapped = ARM_BONES.get(_ysm_bone_name(bone["name"]))
+        mapped = ARM_BONES.get(bone["name"])
         if mapped is None:
             continue
         name, parent = mapped
@@ -621,7 +791,7 @@ def build_arm_geometry(geometry):
             arm_bone["parent"] = parent
         bones.append(arm_bone)
 
-    assert {bone["name"] for bone in bones} == {name for name, _ in ARM_BONES.values()}, \
+    assert [bone["name"] for bone in bones] == list(ARM_BONES), \
         "第一人称手臂骨骼不完整"
     return {
         "format_version": "1.12.0",
@@ -674,13 +844,24 @@ def main():
     validate_controller(controller, set(main_clips))
 
     uv_diagnostics = {}
+    scale_peak = whale_scale_peak(built)
+    assert scale_peak <= WHALE_SCALE_PEAK, \
+        f"迷你蓝鲸缩放峰值 {scale_peak:.2f} 超过 {WHALE_SCALE_PEAK}，需同步调整厚度"
+    assert WHALE_THICKNESS * scale_peak <= WHALE_PEAK_THICKNESS, \
+        f"迷你蓝鲸放大后厚度 {WHALE_THICKNESS * scale_peak:.2f}u 超过 {WHALE_PEAK_THICKNESS}u"
+
     geometry, stats, height_blocks = build_geometry(model, uv_diagnostics)
+    restructure_ysm_skeleton(geometry)
     cubes = validate(geometry, built, stats)
     assert cubes == stats["cubes"] + stats["mesh_cubes"], "方块统计不一致"
     arm_geometry = build_arm_geometry(geometry)
     bone_names = {bone["name"] for bone in geometry["minecraft:geometry"][0]["bones"]}
     assert {"LeftHandLocator", "RightHandLocator"} <= bone_names, \
         "主模型缺少 YSM 手持物定位骨骼"
+    arm_anim_bytes = load_template(ARM_TEMPLATE, ARM_TEMPLATE_EXTRA_BONES,
+                                   ARM_TEMPLATE_REQUIRED, bone_names)
+    tac_anim_bytes = load_template(TAC_TEMPLATE, TAC_TEMPLATE_EXTRA_BONES,
+                                   TAC_TEMPLATE_REQUIRED, bone_names)
     whale_records, other_records = [], []
     whale_faces = []
     for group_name, records in uv_diagnostics.items():
@@ -710,8 +891,8 @@ def main():
          json.dumps(main_anims, ensure_ascii=False, separators=(",", ":"))),
         ("animations/extra.animation.json",
          json.dumps(extra_anims, ensure_ascii=False, separators=(",", ":"))),
-        ("animations/arm.animation.json",
-         json.dumps({"format_version": "1.8.0", "animations": {}}, separators=(",", ":"))),
+        ("animations/arm.animation.json", arm_anim_bytes),
+        ("animations/tac.animation.json", tac_anim_bytes),
         ("controller/main.animation_controllers.json",
          json.dumps(controller, ensure_ascii=False, separators=(",", ":"))),
         ("textures/银铃.png", texture),
@@ -720,18 +901,21 @@ def main():
 
     print(f"骨骼 {len(geometry['minecraft:geometry'][0]['bones'])}；"
           f"方块 {stats['cubes']} 个普通 + {stats['mesh_cubes']} 个网格烘焙"
-          f"（{stats['tri']} 个三角面补成半片平行四边形烘焙"
+          f"（其中迷你蓝鲸 {stats['whale_cubes']} 片厚 {WHALE_THICKNESS}u，缩放峰值 {scale_peak:.2f}×；"
+          f"{stats['tri']} 个三角面补成半片平行四边形烘焙"
           f"{'，跳过 %d 个退化面' % stats['degenerate'] if stats['degenerate'] else ''}）；"
           f"tex1 面 {stats['tex1']}；顶点 UV 偏移 ≤{stats['uv_dev']:.1f}px / "
           f"平行四边形误差 {stats['approx']:.4f} 单位 / 角点残差 {stats['fit']:.4f} 单位")
     print(f"模型高 {height_blocks:.3f} 格 → height_scale {height_scale}；"
-          f"图集 {ATLAS_W}x{ATLAS_H}；自动 idle/walk/run/mine/hammer；轮盘 {len(extra_clips)} 段")
+          f"图集 {ATLAS_W}x{ATLAS_H}；自动 idle/walk/run/mine/hammer；轮盘 {len(extra_clips)} 段；"
+          f"arm/tac 默认动作 {len(json.loads(arm_anim_bytes)['animations'])}/"
+          f"{len(json.loads(tac_anim_bytes)['animations'])} 段")
 
     outputs = ((MANIFEST_OUT, files[0][1]), (MODEL_OUT, files[1][1]),
                (ARM_MODEL_OUT, files[2][1]), (ANIM_MAIN_OUT, files[3][1]),
                (ANIM_EXTRA_OUT, files[4][1]), (ARM_ANIM_OUT, files[5][1]),
-               (CONTROLLER_OUT, files[6][1]), (TEXTURE_OUT, files[7][1]),
-               (ZIP_PATH, archive))
+               (TAC_ANIM_OUT, files[6][1]), (CONTROLLER_OUT, files[7][1]),
+               (TEXTURE_OUT, files[8][1]), (ZIP_PATH, archive))
     if check:
         failures = []
         for path, expected in outputs:

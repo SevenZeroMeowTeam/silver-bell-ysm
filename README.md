@@ -6,10 +6,11 @@
 ## 安装
 
 1. 把 `art/ysm/silver_bell/` 整个文件夹拷到
-   `.minecraft/config/yes_steve_model/custom/silver_bell/`；或直接把
-   `art/ysm/silver_bell.zip` 交给 YSM 的「导入模型」。
-2. 进游戏后执行 `/ysm model reload`，在 YSM 衣柜选择「银铃」皮肤，或用
-   `/ysm model set <玩家名> silver_bell -` 直接应用（模型 ID 即目录名 `silver_bell`）。
+   `.minecraft/config/yes_steve_model/custom/silver_bell/`；或把
+   `art/ysm/silver_bell.zip` 直接放进 `custom/`（或交给 YSM 的「导入模型」）。
+2. 进游戏后执行 `/ysm model reload`，在 YSM 衣柜选择「银铃」皮肤，或用命令应用：
+   文件夹安装用 `/ysm model set <玩家名> silver_bell -`（模型 ID 即目录名）；
+   zip 直接放进 `custom/` 时模型 ID 是 `silver_bell.zip`（YSM 2.6.5 实测，需带 `.zip`）。
 3. 改过文件后 `/ysm model reload`。
 
 ## 动画行为
@@ -24,7 +25,17 @@
   只通过 YSM 的 Z 轮盘选择；不会在平时无故自动播放。按住移动键时 YSM 会自动中止轮盘动作，
   回到走/跑等状态动画（Alt+L 可锁定轮盘动作以便第三人称查看）。
 - **迷你蓝鲸**：图集 tex1 中的鲸鱼贴花区域（106×104）单独用 Lanczos 平滑放大，
-  修复网格烘焙块采样时出现的马赛克；其余脸部/服装区域保持 2× 最近邻像素风。
+  鲸体 4180 片像素面片单独用 0.01u 纸片厚度烘焙（其余网格 0.1u），在 idle 31× /
+  dance 45× 缩放后仍是清晰像素小人；其余脸部/服装区域保持 2× 最近邻像素风。
+- **手持 / 左手持物（`arm`）**：移植 YSM 内置默认模型（CC0）的 57 段条件动作：
+  主手/副手 × 空手、剑、镐、斧、铲、锄、弓、弩、装填弩、盾、钓竿、长矛/骑枪、
+  投掷药水、进食、饮用、望远镜，以及 `$minecraft:mace` 等精确物品；原版与大多数
+  模组物品都会按类别自动匹配，含左手（副手）持物品的 `hold_offhand:*` /
+  `use_offhand:*` / `swing_offhand:*`。
+- **枪械（`tac`）**：移植同一来源的 64 段 TaCZ / Superb Warfare 第三人称枪械动作
+  （`tac:hold/aim/reload/run/climb/melee`、`tac:mainhand/offhand:grenade`、
+  `$tacz:minigun`、`$superbwarfare:minigun`、`superbwarfare:lunge_mine_*` 等），
+  YSM 2.6.5 检测到这两个模组后自动驱动。
 
 ## 仓库结构
 
@@ -37,6 +48,7 @@
 | `art/silver_bell/README.md` | 源模型美术台账 |
 | `tools/silver_bell_ysm.py` | bbmodel → YSM 包生成器（支持 `--check`） |
 | `tools/silver_bell_build.py` | 与模组仓库共用的转换核心（辅助函数） |
+| `tools/ysm_default/` | 移植模板：YSM 2.6.5 内置默认模型（CC0）的 `arm.animation.json` / `tac.animation.json` |
 
 ## 生成 / 校验
 
@@ -55,8 +67,11 @@ Windows 控制台若中文乱码，先 `set PYTHONIOENCODING=utf-8`（乱码只�
   半片平行四边形，误差 ≤0.1025 单位。
 - 13 片细长三角的顶点 UV 偏移最大 78.8px（图集 512 宽，≈15%），预期在正常视距下
   为纯色过渡；鲸鱼本体网格 UV 偏差 ≤1.5px。
-- 数据层验证已覆盖结构自检、9 个产物的字节级 `--check` 与鲸鱼 UV 上限；模型已在
-  Forge 1.20.1 / YSM 2.6.5 中成功加载并应用，挥镐/攻击等姿态仍建议在第三人称实机确认。
+- 主模型按 YSM 默认骨架改名并补了 8 个零方块传力空骨（127 骨），`arm`/`tac` 模板中
+  银铃不存在的默认脸骨/头发/内置枪模通道会被 YSM 忽略；第一人称手臂模型保持 6 骨。
+- 数据层验证已覆盖结构自检、10 个产物的字节级 `--check`、鲸鱼 UV/厚度/缩放上限与
+  模板骨骼白名单；Forge 1.20.1 / YSM 2.6.5 实机已验证：迷你蓝鲸像素清晰，主手剑/弓、
+  副手盾/剑姿态切换，Superb Warfare AK-47 持枪姿态与第一人称手臂均正常生效。
 
 ## 许可证
 

@@ -5,16 +5,18 @@
 
 ## 装法
 1. 把 `silver_bell/` 整个文件夹拷到
-   `.minecraft/config/yes_steve_model/custom/silver_bell/`；或直接把
-   `silver_bell.zip` 交给 YSM 的「导入模型」。
-2. 进游戏后 `/ysm model reload`，在衣柜里选「银铃」皮肤，或执行
-   `/ysm model set <玩家名> silver_bell -` 应用（模型 ID 是目录名 `silver_bell`）。
+   `.minecraft/config/yes_steve_model/custom/silver_bell/`；或把 `silver_bell.zip`
+   直接放进 `custom/`（或交给 YSM 的「导入模型」）。
+2. 进游戏后 `/ysm model reload`，在衣柜里选「银铃」皮肤，或用命令应用：
+   - 文件夹安装：`/ysm model set <玩家名> silver_bell -`（模型 ID 是目录名）；
+   - zip 直接放进 `custom/`：`/ysm model set <玩家名> silver_bell.zip -`
+     （2.6.5 实测模型 ID 带 `.zip` 后缀，写 `silver_bell` 会报「不存在」）。
 3. 改过文件后 `/ysm model reload`。
 
-zip 根目录含八个文件：`ysm.json`、`models/main.json`、`models/arm.json`、
+zip 根目录含九个文件：`ysm.json`、`models/main.json`、`models/arm.json`、
 `animations/main.animation.json`、`animations/extra.animation.json`、
-`animations/arm.animation.json`、`controller/main.animation_controllers.json`、
-`textures/银铃.png`。
+`animations/arm.animation.json`、`animations/tac.animation.json`、
+`controller/main.animation_controllers.json`、`textures/银铃.png`。
 
 ## 动画规则
 - 自动状态：静止播 `idle`；走路播 `walk`；奔跑播 `run`。
@@ -24,7 +26,19 @@ zip 根目录含八个文件：`ysm.json`、`models/main.json`、`models/arm.jso
 - 轮盘（`extra_animation`）共 8 段：`water`、`sleep_in`、`sleep_breath`、
   `idle_snack`、`idle_nap`、`idle_book`、`idle_whale`、`dance`，仅手动从轮盘选择。
   移动键按下时 YSM 会停止轮盘动作并回到走/跑状态动画（Alt+L 可锁定轮盘动画）。
-- 迷你蓝鲸贴图区域单独 Lanczos 平滑，消除 YSM 网格块采样马赛克。
+- **手持 / 使用 / 挥动条件动作（`arm`）**：57 段，覆盖主手与副手 × 各物品分类
+  （空手、剑、镐、斧、铲、锄、弓、弩、装填弩、盾、钓竿、长矛/骑枪、投掷药水、
+  进食、饮用、望远镜）以及 `$minecraft:mace` 等精确物品；YSM 按物品类别自动选择，
+  原版和大多数模组物品都走这套，**包括左手（副手）持物品的 `hold_offhand:*` /
+  `use_offhand:*` / `swing_offhand:*`**。
+- **枪械条件动作（`tac`）**：64 段，YSM 2.6.5 检测到 TaCZ（永恒枪械工坊：零）或
+  Superb Warfare（超限武装）时自动驱动：`tac:idle`、`tac:run`、`tac:hold:rifle/pistol/rpg`、
+  `tac:aim:*`、`tac:reload:*`、`tac:climb*`、`tac:melee:*`、`tac:mainhand/offhand:grenade`，
+  以及 `$tacz:minigun`、`$superbwarfare:minigun`、`$superbwarfare:m_2_hb` 和
+  `superbwarfare:lunge_mine_*`。
+- **迷你蓝鲸**：鲸体贴图区域（106×104）单独 Lanczos 平滑，且鲸体 4180 片像素面片
+  单独用纸片厚度 `WHALE_THICKNESS = 0.01` 烘焙（见下「技术要点」），
+  在 idle（31.35×）与 dance（45.15×）缩放后仍是清晰的像素小人，不再碎成马赛克。
 
 ## 生成（真相源是 bbmodel，别手改产物）
 ```bash
@@ -35,23 +49,37 @@ py tools/silver_bell_ysm.py --check    # 只校验与盘上产物是否一致，
 ## 产物
 | 文件 | 内容 |
 |---|---|
-| `silver_bell/ysm.json` | spec 2 清单：`height_scale`/`width_scale` 0.84、8 段轮盘动作中文名；自动播放的 walk/run/mine/hammer 不进入轮盘 |
-| `silver_bell/models/main.json` | `geometry.silver_bell`，119 骨；839 个原方块 + 8784 个网格烘焙块；银镐已拆出主模型 |
-| `silver_bell/models/arm.json` | YSM 第一人称专用手臂，左右臂/前臂及 `LeftHandLocator` / `RightHandLocator` |
-| `silver_bell/animations/main.animation.json` | 自动状态 idle / walk / run 与一次性 mine / hammer / attack，加 `empty` |
+| `silver_bell/ysm.json` | spec 2 清单：`height_scale`/`width_scale` 0.84、8 段轮盘动作中文名；`files.player.animation` = main / extra / arm / tac |
+| `silver_bell/models/main.json` | `geometry.silver_bell`，127 骨（YSM 默认骨架 + 8 个传力空骨）；839 个原方块 + 8784 个网格烘焙块；银镐已拆出主模型 |
+| `silver_bell/models/arm.json` | YSM 第一人称专用手臂，6 骨（`LeftArm`/`LeftForeArm`/`LeftHandLocator` 与右侧），拍平了主模型的 `LeftHand`/`RightHand` 传力骨 |
+| `silver_bell/animations/main.animation.json` | 自动状态 idle / walk / run 与一次性 mine / hammer / attack，加 `empty`（骨骼名已改写为 YSM 默认骨架名） |
 | `silver_bell/animations/extra.animation.json` | 8 段轮盘动作（water/sleep_in/sleep_breath/idle_snack/idle_nap/idle_book/idle_whale/dance） |
-| `silver_bell/animations/arm.animation.json` | 空的手臂动画文件占位 |
+| `silver_bell/animations/arm.animation.json` | YSM 内置默认模型（CC0）的 57 段手持条件动作，原字节复制 |
+| `silver_bell/animations/tac.animation.json` | YSM 内置默认模型（CC0）的 64 段枪械条件动作，原字节复制 |
 | `silver_bell/controller/main.animation_controllers.json` | `player.post_swing`：主手挥镐/挥动触发 mine 或 hammer |
 | `silver_bell/textures/银铃.png` | 1024×512 图集；tex0 最近邻放大，tex1 的 106×104 蓝鲸区域 Lanczos 平滑 |
-| `silver_bell.zip` | 上面八个文件的确定性打包（固定时间戳，可复现，可直接导入 YSM） |
+| `silver_bell.zip` | 上面九个文件的确定性打包（固定时间戳，可复现，可直接导入 YSM） |
 
 ## 技术要点 / 已知坑
 - **YSM 只渲染 cubes**，bbmodel 的 103 个 mesh 元素（脸片、眼片、迷你蓝鲸、服装）
   必须烘焙：每个网格面 → 一片 `MESH_THICKNESS = 0.1` 单薄的盒子（北/南两面同形，
   对应 mod 里的双面 `entityCutoutNoCull`）。共 8784 面；20 个零面积面按 mod 网格层
   同一判据跳过。
+- **迷你蓝鲸用 0.01 纸片厚度**（`WHALE_THICKNESS`）：这只鲸是 4180 片 ~0.001–0.015u
+  大小的纯色像素面片，挂在 `tail_03` 下的「迷你蓝鲸 · 总控」在 idle / dance 里会被
+  放大 31–45 倍。0.1u 厚的烘焙块放大后变成 3–4.5u 厚、前后两面错开 ±1.5–2.2u，
+  像素画直接碎成马赛克；改成 0.01u（放大后 0.31–0.45u）后恢复成清晰的像素小人。
+  生成器会从动画里核对缩放峰值（`WHALE_SCALE_PEAK = 45.16`），超过就报错提醒。
+- **主模型骨骼对齐 YSM 默认骨架**（这样内置 `arm` / `tac` 动作可以原样复用）：
+  `root→Root`、`body→UpperBody`、`head→Head`、`left_arm→LeftArm`、
+  `left_forearm→LeftForeArm`、`left_leg/shin/foot→LeftLeg/LeftLowerLeg/LeftFoot`
+  （右侧同理），并插入零方块/零旋转的传力空骨 `MAllBody`、`AllBody`、`UpBody`、
+  `DownBody`、`AllHead`、`Arm`、`LeftHand`、`RightHand`（pivot 取参考骨骼/两肩中点），
+  静止姿态与改名前逐像素一致；bbmodel 的 idle/walk/run 等动画同步改写到新名称。
+  `arm` / `tac` 模板里引用但银铃没有的默认专属骨骼（`LeftEyebrow`/`Pupil` 等脸骨、
+  `long_h1`/`ak47` 等头发/枪模）由校验白名单允许，YSM 会忽略缺失骨骼的通道。
 - 三角面没有对应原语，补成「占一半的平行四边形」；多出来的半边沿面法线沉进模型
-  0.1 单位，保证它输给所有正常面（三角面之间只剩同平面、几乎同纹理的抢深度）。
+  一个厚度，保证它输给所有正常面（三角面之间只剩同平面、几乎同纹理的抢深度）。
 - 网格块的旋转由轴向矩阵反解 Euler（`Rz·Ry·Rx`，`rx=-x, ry=-y, rz=+z`），
   逐块自检角点回代误差：`fit ≤ 0.35u`（≈0.022 格），`approx ≤ 0.10u`。
 - 起点选择按「几何位移 ×32 + 逐顶点 UV 偏移」打分。只看 UV 会让细长三角选出
@@ -71,10 +99,12 @@ py tools/silver_bell_ysm.py --check    # 只校验与盘上产物是否一致，
 - 跳舞动画里有一个 `effects` animator 不对应任何骨骼，转换器会跳过并打印警告，属正常。
 
 ## 核验口径
-- `--check` 字节级比对 9 个输出：YSM 清单、主模型、手臂模型、主动画、轮盘动画、
-  手臂动画占位、攻击控制器、图集 PNG、ZIP。
-- 结构自检：119 骨名唯一、父骨骼存在、逐面 UV 落在 1024×512 内且尺寸非零、
-  动画骨骼引用存在（允许动画引用已拆出的 `银镐`）、`approx/fit/uv_dev` 上限及
-  鲸鱼网格（`小鲸鱼刺绣围裙` / `蓝鲸弯尾` / `鲸尾分叉鳍`）专属 UV ≤2px。
-- 模型资源在 Forge 1.20.1 / YSM 2.6.5 实例中成功加载并应用；`idle/walk/run` 与
-  挥镐/攻击动画姿态仍建议在第三人称实机观察确认。
+- `--check` 字节级比对 10 个输出：YSM 清单、主模型、手臂模型、主动画、轮盘动画、
+  手臂条件动画、枪械条件动画、攻击控制器、图集 PNG、ZIP。
+- 结构自检：127 骨名唯一、父骨骼存在、逐面 UV 落在 1024×512 内且尺寸非零、
+  动画骨骼引用存在（允许动画引用已拆出的 `银镐`）、`approx/fit/uv_dev` 上限、
+  鲸鱼网格（`小鲸鱼刺绣围裙` / `蓝鲸弯尾` / `鲸尾分叉鳍`）专属 UV ≤2px、
+  全部鲸体方块厚度 = `WHALE_THICKNESS`、鲸鱼缩放峰值上限。
+- Forge 1.20.1 / YSM 2.6.5 实机验证（2026-12-20）：迷你蓝鲸为清晰像素小人；
+  主手钻石剑/弓、副手盾/铁剑姿态随物品切换；Superb Warfare AK-47 触发 `tac:hold:rifle`
+  持枪姿态；第一人称手臂渲染与内置默认模型行为一致。

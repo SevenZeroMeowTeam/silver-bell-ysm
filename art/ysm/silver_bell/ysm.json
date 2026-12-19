@@ -33,7 +33,8 @@
       "animation": {
         "main": "animations/main.animation.json",
         "extra": "animations/extra.animation.json",
-        "arm": "animations/arm.animation.json"
+        "arm": "animations/arm.animation.json",
+        "tac": "animations/tac.animation.json"
       },
       "animation_controllers": [
         "controller/main.animation_controllers.json"
