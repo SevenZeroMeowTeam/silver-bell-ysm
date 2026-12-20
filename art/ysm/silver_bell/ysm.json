@@ -14,14 +14,14 @@
     "render_layers_first": false,
     "free": true,
     "extra_animation": {
-      "water": "浇水 · 提壶",
-      "sleep_in": "戴眼罩 · 入睡",
-      "sleep_breath": "熟睡 · 呼吸",
-      "idle_snack": "待机 · 尾巴掏零食",
-      "idle_nap": "待机 · 尾巴掏眼罩小憩",
-      "idle_book": "待机 · 手持黑色 Z 字书",
-      "idle_whale": "待机 · 尾巴放出与回收迷你蓝鲸",
-      "dance": "舞蹈 · DeepSeek 双人舞"
+      "extra0": "water",
+      "extra1": "sleep_in",
+      "extra2": "sleep_breath",
+      "extra3": "idle_snack",
+      "extra4": "idle_nap",
+      "extra5": "idle_book",
+      "extra6": "idle_whale",
+      "extra7": "dance"
     }
   },
   "files": {

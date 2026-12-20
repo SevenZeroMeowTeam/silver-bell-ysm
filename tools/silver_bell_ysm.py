@@ -27,13 +27,15 @@ YSM 一个皮肤只认一张贴图，所以两张 256² 并成 1024×512 图集�
 动画拆分为四部分：
   * main.animation.json：自动播放的 idle / walk / run，以及供 post_swing 控制器
     引用的一次性挥动动作：挖矿 mine（bbmodel 的「采矿 · 银镐」）、砍树 chop 与
-    收集 gather（tools/ysm_actions.json 手写关键帧）；
+    收集 gather（tools/ysm_actions.json 手写关键帧）；另含手写的 jump / fly
+    循环动作，腿部只做小幅弯曲，确保跳跃/飞行时不会从裙摆里穿出来；
   * extra.animation.json：只通过 YSM 轮盘选择的 8 段动作（浇水、睡眠、零食、
     小憩、看书、鲸鱼、舞蹈等）；
   * arm.animation.json：YSM 内置默认模型（CC0）的手持条件动作（hold / use /
     swing 主手与副手，含各物品分类与 $命名空间:物品 精确匹配），第一人称手臂与
     第三人称主模型共用；只依赖 YSM 标准骨骼名，原样放入包内；
-  * tac.animation.json：同一来源的 TaCZ / Superb Warfare 第三人称枪械动作
+  * tac.animation.json：同一来源的 TaCZ / Superb Warfare 第三人称枪械动作（持枪状态把
+    RightHandLocator 缩放到 0，隐藏 YSM 渲染的原版手持物品）
     （tac:hold / aim / reload / run / climb / melee 等），由 YSM 2.6.5 在检测到
     这两个模组时自动驱动。
 
@@ -183,7 +185,51 @@ ANIM_DISPLAY = {ascii_name: chinese for chinese, ascii_name in ANIM_NAMES.items(
 AUTO_ANIMATION_ORDER = ("idle_whale", "walk", "run")
 # 控制器驱动的三类一次性挥动动作：挖矿 / 砍树 / 收集（挥剑交给 YSM 内置 swing:sword）
 SWING_ACTIONS = ("mine", "chop", "gather")
-AUTHORED_ACTIONS = ("chop", "gather")
+AUTHORED_ACTIONS = ("chop", "gather", "jump", "fly", "mine")
+# 手写动作里允许覆盖 bbmodel 同名动画（采矿动画改成一次性手持镐挥动）
+AUTHORED_OVERRIDES = {"mine"}
+LOOP_ACTIONS = ("jump", "fly")
+# 自动状态动画（全部要核对裙摆净空 + 叠加裙摆风摆）
+AUTO_CLIPS = ("idle", "walk", "run", "jump", "fly")
+# 跑步动画腿部摆幅缩放：原跑步抬腿会戳出裙摆，0.7 后仍保留跑步节奏且留在裙内。
+RUN_LEG_SCALE = 0.7
+# 裙摆随风飘动：clip → (幅度°, 整段循环次数, 采样关键帧数)
+SKIRT_WIND = {
+    "idle": (2.5, 4, 24),
+    "walk": (3.0, 2, 12),
+    "run": (5.0, 2, 12),
+    "jump": (6.0, 2, 12),
+    "fly": (6.0, 2, 12),
+}
+SKIRT_PANELS = tuple(f"裙摆随动_{index:02d}" for index in range(16))
+# 手持物品显示白名单：只显示模组枪械（TaCZ / 超限武装 / 末日铃兰），隐藏原版与其他物品。
+SHOW_ITEMS = (
+    "tacz:modern_kinetic_gun",
+    "apocalypse_zombies:awm",
+    "apocalypse_zombies:m1_garand",
+    "apocalypse_zombies:rsc_1917",
+    "apocalypse_zombies:mosin_nagant",
+    "apocalypse_zombies:kar98k",
+    "apocalypse_zombies:win94",
+    "apocalypse_zombies:crossbow",
+    "apocalypse_zombies:uzi",
+    "apocalypse_zombies:ump45",
+    "apocalypse_zombies:s686",
+    "apocalypse_zombies:colt_1878",
+)
+AZ_GUN_ITEMS = tuple(item for item in SHOW_ITEMS if item.startswith("apocalypse_zombies:"))
+SUPERB_GUN_TAG = "superbwarfare:gun"
+
+
+def _gun_expr(slot, items=SHOW_ITEMS):
+    listed = ", ".join(f"'{item}'" for item in items)
+    return (f"(q.is_item_name_any('{slot}', {listed}) || "
+            f"q.equipped_item_any_tag('{slot}', '{SUPERB_GUN_TAG}'))")
+
+
+SHOW_MAIN_EXPR = _gun_expr("mainhand") + " ? 1 : 0"
+SHOW_OFF_EXPR = _gun_expr("offhand") + " ? 1 : 0"
+AZ_GUN_COND = _gun_expr("mainhand", AZ_GUN_ITEMS)
 WHEEL_ANIMATIONS = tuple(
     name for name in ANIM_DISPLAY if name not in {"walk", "run", "mine", "hammer"}
 )
@@ -213,7 +259,9 @@ def load_authored_actions(path):
     关键帧按 bbmodel 内部坐标与骨骼名书写（与 bbmodel 动画一致），这里按
     build_animations 的同一约定换算成 Bedrock JSON 空间：rotation 取
     [-x, -y, z]、position 取 [-x, y, z]，骨骼名留给 _remap_animation_bones 统一改。
-    要求每个通道从 0 秒到片尾都是全零，保证控制器进出状态时平滑接回待机/手持姿态。
+    一次性挥动（chop / gather）要求每个通道从 0 秒到片尾都是全零，保证控制器进出
+    状态时平滑接回待机/手持姿态；循环动作（jump / fly，clip 带 "loop": true）要求
+    首尾关键帧相同，方便无缝循环。
     """
     document = json.loads(path.read_text(encoding="utf-8"))
     clips = {}
@@ -221,6 +269,7 @@ def load_authored_actions(path):
         assert name not in clips, f"手写动作重名: {name}"
         length = float(clip["length"])
         assert length > 0, f"{name} 时长非法"
+        loop = bool(clip.get("loop", False))
         bones = {}
         for bone, channels in clip["bones"].items():
             entry = bones.setdefault(bone, {})
@@ -231,9 +280,14 @@ def load_authored_actions(path):
                                 for t, vec in frames.items())
                 assert parsed[0][0] == 0.0 and parsed[-1][0] == length, \
                     f"{name}/{bone}/{channel} 关键帧必须覆盖 0..{length}"
-                assert all(abs(v) < 1e-9 for v in parsed[0][1]) and \
-                    all(abs(v) < 1e-9 for v in parsed[-1][1]), \
-                    f"{name}/{bone}/{channel} 首尾关键帧必须归零"
+                if loop:
+                    assert all(abs(a - b) < 1e-6
+                               for a, b in zip(parsed[0][1], parsed[-1][1])), \
+                        f"{name}/{bone}/{channel} 循环动作首尾关键帧必须相同"
+                else:
+                    assert all(abs(v) < 1e-9 for v in parsed[0][1]) and \
+                        all(abs(v) < 1e-9 for v in parsed[-1][1]), \
+                        f"{name}/{bone}/{channel} 首尾关键帧必须归零"
                 out = {}
                 for t, vec in parsed:
                     assert len(vec) == 3, f"{name}/{bone}/{channel} 向量长度错误"
@@ -244,7 +298,7 @@ def load_authored_actions(path):
                         vector = [fnum(-x), fnum(y), fnum(z)]
                     out[time_key(t)] = {"vector": vector, "easing": "catmullrom"}
                 entry[channel] = out
-        clips[name] = {"loop": False, "animation_length": fnum(length), "bones": bones}
+        clips[name] = {"loop": loop, "animation_length": fnum(length), "bones": bones}
     return clips
 
 
@@ -736,6 +790,281 @@ def validate(geometry, anims, stats):
     return cubes
 
 
+# 跳跃 / 飞行时腿部不能从钟形裙摆里穿出来：拿裙摆外壳的三角面做径向射线检查，
+# 要求每个时刻的腿部顶点都留在裙摆外表面之内（余量 ≥ 0.1 单位）。
+SKIRT_BONE_PREFIXES = ("裙褶_", "裙摆随动_", "waist_fall_", "裙侧垂链")
+LEG_BONES = ("LeftLeg", "LeftLowerLeg", "LeftFoot",
+             "RightLeg", "RightLowerLeg", "RightFoot")
+SKIRT_CLEARANCE_MIN = 0.1
+CUBE_FACES = ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1),
+              (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))
+
+
+def _rotation_matrix(rx, ry, rz):
+    rx, ry, rz = math.radians(rx), math.radians(ry), math.radians(rz)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    rx_m = ((1, 0, 0), (0, cx, -sx), (0, sx, cx))
+    ry_m = ((cy, 0, sy), (0, 1, 0), (-sy, 0, cy))
+    rz_m = ((cz, -sz, 0), (sz, cz, 0), (0, 0, 1))
+
+    def mul(a, b):
+        return tuple(tuple(sum(a[i][k] * b[k][j] for k in range(3))
+                           for j in range(3)) for i in range(3))
+    return mul(rz_m, mul(ry_m, rx_m))
+
+
+def _apply_rotation(matrix, point, pivot):
+    vec = (point[0] - pivot[0], point[1] - pivot[1], point[2] - pivot[2])
+    return [sum(matrix[i][j] * vec[j] for j in range(3)) + pivot[i]
+            for i in range(3)]
+
+
+def _cube_corners(cube):
+    ox, oy, oz = cube["origin"]
+    sx, sy, sz = cube["size"]
+    corners = [[ox + (sx if mask & 1 else 0),
+                oy + (sy if mask & 2 else 0),
+                oz + (sz if mask & 4 else 0)] for mask in range(8)]
+    if "rotation" in cube:
+        matrix = _rotation_matrix(*cube["rotation"])
+        corners = [_apply_rotation(matrix, p, cube["pivot"]) for p in corners]
+    return corners
+
+
+def _bone_chain(bones_by_name, name):
+    chain = []
+    while name is not None:
+        bone = bones_by_name[name]
+        chain.append(bone)
+        name = bone.get("parent")
+    return chain
+
+
+def _world_point(bones_by_name, bone_name, local, anim):
+    point = local
+    for bone in _bone_chain(bones_by_name, bone_name):
+        rest = bone.get("rotation", (0.0, 0.0, 0.0))
+        posed = anim.get(bone["name"], (0.0, 0.0, 0.0))
+        matrix = _rotation_matrix(*(rest[i] + posed[i] for i in range(3)))
+        point = _apply_rotation(matrix, point, bone.get("pivot", (0.0, 0.0, 0.0)))
+    return point
+
+
+def _rotation_at(clip, bone, time):
+    frames = clip.get("bones", {}).get(bone, {}).get("rotation")
+    if not frames:
+        return [0.0, 0.0, 0.0]
+    parsed = sorted((float(key), entry["vector"]) for key, entry in frames.items())
+    if time <= parsed[0][0]:
+        return [float(v) for v in parsed[0][1]]
+    if time >= parsed[-1][0]:
+        return [float(v) for v in parsed[-1][1]]
+    for (t0, v0), (t1, v1) in zip(parsed, parsed[1:]):
+        if t0 <= time <= t1:
+            ratio = 0.0 if t1 == t0 else (time - t0) / (t1 - t0)
+            return [float(v0[i]) + (float(v1[i]) - float(v0[i])) * ratio
+                    for i in range(3)]
+    return [float(v) for v in parsed[-1][1]]
+
+
+def _skirt_triangles(bones_by_name, anim):
+    triangles = []
+    for bone in bones_by_name.values():
+        name = bone["name"]
+        if name != "skirt" and not name.startswith(SKIRT_BONE_PREFIXES):
+            continue
+        for cube in bone.get("cubes", []):
+            world = [_world_point(bones_by_name, name, corner, anim)
+                     for corner in _cube_corners(cube)]
+            for face in CUBE_FACES:
+                a, b, c, d = (world[i] for i in face)
+                triangles.append((a, b, c))
+                triangles.append((a, c, d))
+    return triangles
+
+
+def _leg_vertices(bones_by_name, anim):
+    vertices = []
+    for bone_name in LEG_BONES:
+        for cube in bones_by_name[bone_name].get("cubes", []):
+            vertices.extend(_world_point(bones_by_name, bone_name, corner, anim)
+                            for corner in _cube_corners(cube))
+    return vertices
+
+
+def _skirt_radius_at(triangles, y, dx, dz):
+    """在高度 y 上从角色中轴向 (dx, dz) 方向打水平射线，返回裙摆外壳最远交点距离。"""
+    length = math.hypot(dx, dz)
+    dx, dz = dx / length, dz / length
+    far = 0.0
+    for a, b, c in triangles:
+        e1 = [b[i] - a[i] for i in range(3)]
+        e2 = [c[i] - a[i] for i in range(3)]
+        # 3D 射线 p = (0, y, 0) + t * (dx, 0, dz) 与三角形求交（Möller–Trumbore）
+        h = [-e2[1] * dz, e2[2] * dx - e2[0] * dz, e2[1] * dx]
+        det = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2]
+        if abs(det) < 1e-9:
+            continue
+        inv = 1.0 / det
+        pv = [-a[0], y - a[1], -a[2]]
+        u = (pv[0] * h[0] + pv[1] * h[1] + pv[2] * h[2]) * inv
+        if u < -1e-6 or u > 1.0 + 1e-6:
+            continue
+        q = [pv[1] * e1[2] - pv[2] * e1[1],
+             pv[2] * e1[0] - pv[0] * e1[2],
+             pv[0] * e1[1] - pv[1] * e1[0]]
+        v = (dx * q[0] + dz * q[2]) * inv
+        if v < -1e-6 or u + v > 1.0 + 1e-6:
+            continue
+        t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv
+        if t > far:
+            far = t
+    return far
+
+
+def move_hand_cubes_to_hands(geometry):
+    """把挂在 Left/RightHandLocator 上的手部方块挪到父骨 Left/RightHand。
+
+    YSM 默认模型里 HandLocator 是纯定位空骨（用来挂手持物）；缩放/位移定位骨只应
+    影响手持物，不应把手部方块一起缩放或带飞。Left/RightHand 与 Locator 同 pivot，
+    静止姿态完全不变。
+    """
+    bones = geometry["minecraft:geometry"][0]["bones"]
+    by_name = {bone["name"]: bone for bone in bones}
+    for locator_name, hand_name in (("LeftHandLocator", "LeftHand"),
+                                    ("RightHandLocator", "RightHand")):
+        locator = by_name[locator_name]
+        hand = by_name[hand_name]
+        assert locator.get("pivot") == hand.get("pivot"), \
+            f"{locator_name} 与 {hand_name} 的 pivot 不一致"
+        assert not locator.get("rotation"), f"{locator_name} 不应带静止旋转"
+        cubes = locator.pop("cubes", [])
+        if cubes:
+            hand.setdefault("cubes", []).extend(cubes)
+
+
+def _sample_rotation(clip, bone, time):
+    frames = clip.get("bones", {}).get(bone, {}).get("rotation")
+    if not frames:
+        return [0.0, 0.0, 0.0]
+    parsed = sorted((float(key), entry["vector"] if isinstance(entry, dict)
+                     and "vector" in entry else entry)
+                    for key, entry in frames.items())
+    if time <= parsed[0][0]:
+        return [float(v) for v in parsed[0][1]]
+    if time >= parsed[-1][0]:
+        return [float(v) for v in parsed[-1][1]]
+    for (t0, v0), (t1, v1) in zip(parsed, parsed[1:]):
+        if t0 <= time <= t1:
+            ratio = 0.0 if t1 == t0 else (time - t0) / (t1 - t0)
+            return [float(v0[i]) + (float(v1[i]) - float(v0[i])) * ratio
+                    for i in range(3)]
+    return [float(v) for v in parsed[-1][1]]
+
+
+def apply_run_legs(clips):
+    """压低跑步腿部摆幅，避免大腿/小腿穿过裙摆。"""
+    clip = clips["run"]
+    for bone in LEG_BONES:
+        rotation = clip.get("bones", {}).get(bone, {}).get("rotation")
+        if not rotation:
+            continue
+        for entry in rotation.values():
+            if isinstance(entry, dict) and "vector" in entry:
+                entry["vector"] = [fnum(float(v) * RUN_LEG_SCALE) for v in entry["vector"]]
+
+
+def apply_skirt_wind(clips):
+    """给自动状态动画叠加裙摆面板的循环风摆（绕裙一周的相位差形成飘动波浪）。"""
+    for clip_name, (amplitude, cycles, samples) in SKIRT_WIND.items():
+        clip = clips[clip_name]
+        length = float(clip["animation_length"])
+        original_bones = {bone: {ch: dict(frames) for ch, frames in channels.items()}
+                          for bone, channels in clip.get("bones", {}).items()}
+        base_clip = {"bones": original_bones}
+        for index, bone in enumerate(SKIRT_PANELS):
+            frames = {}
+            for step in range(samples + 1):
+                time = length * step / samples
+                base = _sample_rotation(base_clip, bone, time)
+                phase = 2.0 * math.pi * cycles * time / length + index * 0.62
+                wind = [
+                    # 裙摆整体向外微张（0..amp），再叠加向外的呼吸式摆动
+                    amplitude * (0.5 - 0.5 * math.cos(phase)),
+                    amplitude * 0.15 * math.sin(phase + 0.5),
+                    amplitude * 0.25 * math.sin(phase + 1.1),
+                ]
+                vector = [fnum(base[i] + wind[i]) for i in range(3)]
+                frames[time_key(time)] = {"vector": vector, "easing": "catmullrom"}
+            clip.setdefault("bones", {}).setdefault(bone, {})["rotation"] = frames
+
+
+def _animation_end_time(anim):
+    end = float(anim.get("animation_length") or 0.0)
+    for channels in anim.get("bones", {}).values():
+        for channel in channels.values():
+            if isinstance(channel, dict):
+                for key in channel:
+                    try:
+                        end = max(end, float(key))
+                    except (TypeError, ValueError):
+                        continue
+    return end or 0.0417
+
+
+def apply_locator_visibility(animations):
+    """给所有动画的左右手定位骨写入显示/隐藏表达式。
+
+    YSM 的手持物渲染器按 RightHandLocator / LeftHandLocator 的缩放决定是否绘制原版物品：
+    缩放 0 时跳过（隐藏）。这里用 Molang 表达式只对白名单模组枪械返回 1，其余物品返回 0；
+    手部方块已挪到 Hand/ForeArm 骨上，不会跟着定位骨一起消失。
+    """
+    for anim in animations.values():
+        bones = anim.setdefault("bones", {})
+        bones.setdefault("RightHandLocator", {})["scale"] = [SHOW_MAIN_EXPR] * 3
+        bones.setdefault("LeftHandLocator", {})["scale"] = [SHOW_OFF_EXPR] * 3
+    return animations
+
+def validate_skirt_clearance(geometry, clips, samples=8):
+    """核对 jump / fly 每个采样时刻的腿部都在裙摆内（不穿裙）。"""
+    bones_by_name = {bone["name"]: bone
+                     for bone in geometry["minecraft:geometry"][0]["bones"]}
+    worst_overall = None
+    for clip_name in AUTO_CLIPS:
+        assert clip_name in clips, f"缺少 {clip_name} 动画"
+        clip = clips[clip_name]
+        assert clip.get("loop") is True, f"{clip_name} 必须循环播放"
+        length = float(clip["animation_length"])
+        worst = (float("inf"), None)
+        for step in range(samples + 1):
+            time = length * step / samples
+            anim = {name: _rotation_at(clip, name, time)
+                    for name in clip.get("bones", {})}
+            triangles = _skirt_triangles(bones_by_name, anim)
+            for vertex in _leg_vertices(bones_by_name, anim):
+                y = vertex[1]
+                if not (5.4 < y < 20.4):
+                    continue
+                radius = math.hypot(vertex[0], vertex[2])
+                if radius < 0.05:
+                    continue
+                shell = _skirt_radius_at(triangles, y, vertex[0], vertex[2])
+                if shell <= 0.0:
+                    continue
+                margin = shell - radius
+                if margin < worst[0]:
+                    worst = (margin, (step, round(y, 2), round(radius, 2),
+                                      round(shell, 2)))
+        assert worst[0] >= SKIRT_CLEARANCE_MIN, \
+            f"{clip_name} 腿部穿出裙摆：最小余量 {worst[0]:.2f}u（采样 {worst[1]}）"
+        print(f"{clip_name} 裙摆净空余量 ≥ {worst[0]:.2f}u")
+        if worst_overall is None or worst[0] < worst_overall:
+            worst_overall = worst[0]
+    return worst_overall
+
+
 # YSM 内置 arm.animation.json 的 swing:* 条件动作已经接管的物品分类，收集动作要排除它们，
 # 避免控制器与内置挥动动作叠在一起。
 GATHER_SWING_EXCLUSIONS = (
@@ -760,10 +1089,16 @@ def build_swing_controller():
                     "default": {
                         "animations": ["empty"],
                         "transitions": [
+                            {"az_hold": AZ_GUN_COND},
                             {"mine": MINE_SWING_CONDITION},
                             {"chop": CHOP_SWING_CONDITION},
                             {"gather": GATHER_SWING_CONDITION},
                         ],
+                    },
+                    "az_hold": {
+                        "animations": ["az_gun_hold"],
+                        "transitions": [{"default": f"!({AZ_GUN_COND})"}],
+                        "blend_transition": 0.15,
                     },
                     **{
                         action: {
@@ -783,7 +1118,7 @@ def validate_controller(controller, animation_names):
     controllers = controller["animation_controllers"]
     assert set(controllers) == {"player.post_swing"}, "挥手控制器集合不正确"
     states = controllers["player.post_swing"]["states"]
-    assert set(states) == {"default", *SWING_ACTIONS}, "挥手控制器状态不正确"
+    assert set(states) == {"default", "az_hold", *SWING_ACTIONS}, "挥手控制器状态不正确"
     for state_name, state in states.items():
         assert set(state.get("animations", [])) <= animation_names, \
             f"{state_name} 控制器引用了未定义的动画"
@@ -792,18 +1127,21 @@ def validate_controller(controller, animation_names):
         assert states[action]["transitions"] == [{"default": "q.all_animations_finished"}], \
             f"{action} 状态必须播完回到 default"
     transitions = states["default"].get("transitions", [])
-    assert [next(iter(entry)) for entry in transitions] == list(SWING_ACTIONS), \
-        "挥动状态顺序必须是 挖矿 → 砍树 → 收集"
-    mine_cond = transitions[0]["mine"]
+    assert [next(iter(entry)) for entry in transitions] == ["az_hold", *SWING_ACTIONS], \
+        "挥动状态顺序必须是 持枪 → 挖矿 → 砍树 → 收集"
+    assert states["az_hold"]["animations"] == ["az_gun_hold"], "持枪状态必须播放 az_gun_hold"
+    assert "q.is_item_name_any('mainhand'" in transitions[0]["az_hold"], \
+        "持枪状态必须按主手物品 id 判断末日铃兰枪械"
+    mine_cond = transitions[1]["mine"]
     assert ("#minecraft:pickaxes" in mine_cond
             and ":pickaxe'" in mine_cond
             and "$apocalypse_zombies:copper_pickaxe" in mine_cond), \
         "挖掘状态必须覆盖原版镐子标签、YSM 镐分类和模组铜镐"
     assert "ctrl.swing('mainhand'" in mine_cond, "挖掘状态必须检测主手挥动"
-    chop_cond = transitions[1]["chop"]
+    chop_cond = transitions[2]["chop"]
     assert CHOP_SWING_CONDITION == chop_cond and ":axe'" in chop_cond, \
         "砍树状态必须检测主手斧分类"
-    gather_cond = transitions[2]["gather"]
+    gather_cond = transitions[3]["gather"]
     assert "ysm.swinging" in gather_cond and "ysm.swinging_arm" in gather_cond, \
         "收集状态必须检测玩家主手挥动"
     for item in GATHER_SWING_EXCLUSIONS:
@@ -830,7 +1168,9 @@ def build_manifest(anims, height_scale):
             "default_texture": "银铃",
             "render_layers_first": False,
             "free": True,
-            "extra_animation": {name: ANIM_DISPLAY[name] for name in WHEEL_ANIMATIONS},
+            "extra_animation": {
+                f"extra{index}": name for index, name in enumerate(WHEEL_ANIMATIONS)
+            },
         },
         "files": {
             "player": {
@@ -855,6 +1195,8 @@ def build_arm_geometry(geometry):
     结构拍平成 LeftForeArm → LeftHandLocator（手部方块本来就挂在这个骨上）。
     """
     source = geometry["minecraft:geometry"][0]
+    source_bones = {bone["name"]: bone for bone in source["bones"]}
+    hand_sources = {"LeftHandLocator": "LeftHand", "RightHandLocator": "RightHand"}
     bones = []
     for bone in source["bones"]:
         mapped = ARM_BONES.get(bone["name"])
@@ -868,6 +1210,13 @@ def build_arm_geometry(geometry):
         if parent:
             arm_bone["parent"] = parent
         bones.append(arm_bone)
+    # 手部方块挂到前臂骨上，HandLocator 只做定位（缩放隐藏手持物时不连手一起隐藏）
+    by_name = {bone["name"]: bone for bone in bones}
+    for locator_name, hand_source in hand_sources.items():
+        hand = source_bones.get(hand_source)
+        forearm_name = "LeftForeArm" if locator_name.startswith("Left") else "RightForeArm"
+        if hand and hand.get("cubes"):
+            by_name[forearm_name].setdefault("cubes", []).extend(deepcopy(hand["cubes"]))
 
     assert [bone["name"] for bone in bones] == list(ARM_BONES), \
         "第一人称手臂骨骼不完整"
@@ -903,7 +1252,8 @@ def main():
     assert set(authored) == set(AUTHORED_ACTIONS), \
         f"手写动作集合不匹配: {sorted(authored)}"
     for name in authored:
-        assert name not in built, f"手写动作与 bbmodel 动画重名: {name}"
+        if name in built:
+            assert name in AUTHORED_OVERRIDES, f"手写动作与 bbmodel 动画重名: {name}"
         built[name] = authored[name]
     _remap_animation_bones(built)
     main_clips = {
@@ -914,11 +1264,23 @@ def main():
     for action in SWING_ACTIONS:
         main_clips[action] = deepcopy(built[action])
         main_clips[action]["loop"] = False
+    for loop_action in LOOP_ACTIONS:
+        main_clips[loop_action] = deepcopy(built[loop_action])
+        main_clips[loop_action]["loop"] = True
     main_clips["empty"] = {"loop": True, "animation_length": 1.0}
+    tac_template_doc = json.loads(TAC_TEMPLATE.read_text(encoding="utf-8"))
+    az_hold = deepcopy(tac_template_doc["animations"]["tac:hold:rifle"])
+    az_hold["loop"] = True
+    az_hold["animation_length"] = 0.0417
+    main_clips["az_gun_hold"] = az_hold
+    apply_run_legs(main_clips)
+    apply_skirt_wind(main_clips)
+    apply_locator_visibility(main_clips)
     extra_clips = {
         name: deepcopy(built[name])
         for name in WHEEL_ANIMATIONS
     }
+    apply_locator_visibility(extra_clips)
     main_anims = {"format_version": "1.8.0", "animations": main_clips}
     extra_anims = {"format_version": "1.8.0", "animations": extra_clips}
     controller = build_swing_controller()
@@ -933,16 +1295,24 @@ def main():
 
     geometry, stats, height_blocks = build_geometry(model, uv_diagnostics)
     restructure_ysm_skeleton(geometry)
+    move_hand_cubes_to_hands(geometry)
     cubes = validate(geometry, built, stats)
+    validate_skirt_clearance(geometry, main_clips)
     assert cubes == stats["cubes"] + stats["mesh_cubes"], "方块统计不一致"
     arm_geometry = build_arm_geometry(geometry)
     bone_names = {bone["name"] for bone in geometry["minecraft:geometry"][0]["bones"]}
     assert {"LeftHandLocator", "RightHandLocator"} <= bone_names, \
         "主模型缺少 YSM 手持物定位骨骼"
-    arm_anim_bytes = load_template(ARM_TEMPLATE, ARM_TEMPLATE_EXTRA_BONES,
-                                   ARM_TEMPLATE_REQUIRED, bone_names)
-    tac_anim_bytes = load_template(TAC_TEMPLATE, TAC_TEMPLATE_EXTRA_BONES,
-                                   TAC_TEMPLATE_REQUIRED, bone_names)
+    arm_doc = json.loads(load_template(ARM_TEMPLATE, ARM_TEMPLATE_EXTRA_BONES,
+                                       ARM_TEMPLATE_REQUIRED, bone_names).decode("utf-8"))
+    apply_locator_visibility(arm_doc["animations"])
+    arm_anim_bytes = json.dumps(arm_doc, ensure_ascii=False,
+                                separators=(",", ":")).encode("utf-8")
+    tac_doc = json.loads(load_template(TAC_TEMPLATE, TAC_TEMPLATE_EXTRA_BONES,
+                                       TAC_TEMPLATE_REQUIRED, bone_names).decode("utf-8"))
+    apply_locator_visibility(tac_doc["animations"])
+    tac_anim_bytes = json.dumps(tac_doc, ensure_ascii=False,
+                                separators=(",", ":")).encode("utf-8")
     whale_records, other_records = [], []
     whale_faces = []
     for group_name, records in uv_diagnostics.items():
@@ -977,6 +1347,14 @@ def main():
         ("controller/main.animation_controllers.json",
          json.dumps(controller, ensure_ascii=False, separators=(",", ":"))),
         ("textures/银铃.png", texture),
+        ("lang/zh_cn.json", json.dumps({
+            f"properties.extra_animation.extra{index}": ANIM_DISPLAY[name]
+            for index, name in enumerate(WHEEL_ANIMATIONS)
+        }, ensure_ascii=False, indent=2) + "\n"),
+        ("lang/en_us.json", json.dumps({
+            f"properties.extra_animation.extra{index}": name
+            for index, name in enumerate(WHEEL_ANIMATIONS)
+        }, ensure_ascii=False, indent=2) + "\n"),
     ]
     archive = build_zip(files)
 
@@ -988,16 +1366,21 @@ def main():
           f"tex1 面 {stats['tex1']}；顶点 UV 偏移 ≤{stats['uv_dev']:.1f}px / "
           f"平行四边形误差 {stats['approx']:.4f} 单位 / 角点残差 {stats['fit']:.4f} 单位")
     print(f"模型高 {height_blocks:.3f} 格 → height_scale {height_scale}；"
-          f"图集 {ATLAS_W}x{ATLAS_H}；自动 idle/walk/run；挥动 slash(内置)/mine/chop/gather；"
+          f"图集 {ATLAS_W}x{ATLAS_H}；自动 idle/walk/run/jump/fly；挥动 slash(内置)/mine/chop/gather；"
+          f"持枪 az_gun_hold；"
           f"轮盘 {len(extra_clips)} 段；"
           f"arm/tac 默认动作 {len(json.loads(arm_anim_bytes)['animations'])}/"
           f"{len(json.loads(tac_anim_bytes)['animations'])} 段")
 
+    lang_dir = PACK_DIR / "lang"
     outputs = ((MANIFEST_OUT, files[0][1]), (MODEL_OUT, files[1][1]),
                (ARM_MODEL_OUT, files[2][1]), (ANIM_MAIN_OUT, files[3][1]),
                (ANIM_EXTRA_OUT, files[4][1]), (ARM_ANIM_OUT, files[5][1]),
                (TAC_ANIM_OUT, files[6][1]), (CONTROLLER_OUT, files[7][1]),
-               (TEXTURE_OUT, files[8][1]), (ZIP_PATH, archive))
+               (TEXTURE_OUT, files[8][1]),
+               (lang_dir / "zh_cn.json", files[9][1]),
+               (lang_dir / "en_us.json", files[10][1]),
+               (ZIP_PATH, archive))
     if check:
         failures = []
         for path, expected in outputs:
