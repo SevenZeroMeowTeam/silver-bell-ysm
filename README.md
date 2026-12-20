@@ -16,9 +16,18 @@
 ## 动画行为
 
 - **自动播放（主状态）**：静止时 `idle`（银铃待机，尾巴与迷你蓝鲸）；走路 `walk`；
-  奔跑 `run`；主手挥动镐子（原版 `#minecraft:pickaxes`、YSM `:pickaxe` 分类或
-  `apocalypse_zombies:copper_pickaxe`）触发一次 `mine`；其他主手挥动触发一次
-  `hammer`。一次性动作播放完毕后自动回到当前状态动画。
+  奔跑 `run`。
+- **四类独立挥动动作**（`player.post_swing` 控制器 + YSM 内置条件动画）：
+  - **挥剑**：主手剑由 `arm.animation.json` 的 YSM 内置 `swing:sword` 播放横斩/上挑连段
+    （不占用控制器；钉头锤 `swing$minecraft:mace`、副手剑 `swing_offhand:sword` 同理）；
+  - **挖矿**：主手镐（原版 `#minecraft:pickaxes`、YSM `:pickaxe` 分类或
+    `apocalypse_zombies:copper_pickaxe`）触发一次 `mine`（采矿 · 银镐举镐下挖，1.48s）；
+  - **砍树**：主手斧（`:axe`）触发一次 `chop`（举斧过肩下劈，0.85s，手写关键帧）；
+  - **收集**：其余主手挥动（空手、铲、锄、其他模组物品）触发一次 `gather`
+    （俯身探手拾取再收手，0.9s，手写关键帧），并显式排除已被 YSM 内置 `swing:*`
+    接管的剑 / 长矛 / 骑枪 / 钓竿 / 投掷药水 / 钉头锤。
+  三类控制器动作都是一次性片段，播完由 `q.all_animations_finished` 回到自动状态；
+  原先的 `hammer`（敲打 · 工锤）不再用于通用攻击。
 - **轮盘动作（仅手动）**：`water`（浇水）、`sleep_in`（戴眼罩入睡）、
   `sleep_breath`（熟睡呼吸）、`idle_snack`（尾巴掏零食）、`idle_nap`（眼罩小憩）、
   `idle_book`（手持 Z 字书）、`idle_whale`（尾巴放收迷你蓝鲸）、`dance`（舞蹈）共 8 段，
@@ -49,6 +58,7 @@
 | `tools/silver_bell_ysm.py` | bbmodel → YSM 包生成器（支持 `--check`） |
 | `tools/silver_bell_build.py` | 与模组仓库共用的转换核心（辅助函数） |
 | `tools/ysm_default/` | 移植模板：YSM 2.6.5 内置默认模型（CC0）的 `arm.animation.json` / `tac.animation.json` |
+| `tools/ysm_actions.json` | 手写挥动动作关键帧：砍树 `chop`、收集 `gather`（bbmodel 坐标） |
 
 ## 生成 / 校验
 
@@ -69,9 +79,11 @@ Windows 控制台若中文乱码，先 `set PYTHONIOENCODING=utf-8`（乱码只�
   为纯色过渡；鲸鱼本体网格 UV 偏差 ≤1.5px。
 - 主模型按 YSM 默认骨架改名并补了 8 个零方块传力空骨（127 骨），`arm`/`tac` 模板中
   银铃不存在的默认脸骨/头发/内置枪模通道会被 YSM 忽略；第一人称手臂模型保持 6 骨。
-- 数据层验证已覆盖结构自检、10 个产物的字节级 `--check`、鲸鱼 UV/厚度/缩放上限与
-  模板骨骼白名单；Forge 1.20.1 / YSM 2.6.5 实机已验证：迷你蓝鲸像素清晰，主手剑/弓、
-  副手盾/剑姿态切换，Superb Warfare AK-47 持枪姿态与第一人称手臂均正常生效。
+- 数据层验证已覆盖结构自检、10 个产物的字节级 `--check`、鲸鱼 UV/厚度/缩放上限、
+  模板骨骼白名单与手写动作首尾归零；Forge 1.20.1 / YSM 2.6.5 实机已验证：迷你蓝鲸
+  像素清晰，主手剑/弓、副手盾/剑姿态切换，Superb Warfare AK-47 持枪姿态与第一人称
+  手臂正常生效；挥剑（`swing:sword`）、挖矿（钻石镐 `mine`）、砍树（钻石斧 `chop`）、
+  收集（铁锹/空手 `gather`）四个挥动动作各自独立触发。
 
 ## 许可证
 

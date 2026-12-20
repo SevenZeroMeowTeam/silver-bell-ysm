@@ -25,8 +25,9 @@ YSM 一个皮肤只认一张贴图，所以两张 256² 并成 1024×512 图集�
 平滑放大，避免网格烘焙块采样时出现马赛克），所有 UV 同步 ×2 并取整。
 
 动画拆分为四部分：
-  * main.animation.json：自动播放的 idle / walk / run / mine / hammer，
-    以及供 post_swing 控制器引用的一次性 mine / hammer / attack 片段；
+  * main.animation.json：自动播放的 idle / walk / run，以及供 post_swing 控制器
+    引用的一次性挥动动作：挖矿 mine（bbmodel 的「采矿 · 银镐」）、砍树 chop 与
+    收集 gather（tools/ysm_actions.json 手写关键帧）；
   * extra.animation.json：只通过 YSM 轮盘选择的 8 段动作（浇水、睡眠、零食、
     小憩、看书、鲸鱼、舞蹈等）；
   * arm.animation.json：YSM 内置默认模型（CC0）的手持条件动作（hold / use /
@@ -42,8 +43,13 @@ left_leg/shin/foot → LeftLeg/LeftLowerLeg/LeftFoot（右侧同理），并在�
 零方块的传力空骨 MAllBody / AllBody / UpBody / DownBody / AllHead / Arm /
 LeftHand / RightHand；bbmodel 自带的 idle/walk/run 等动画同步改写到新名字。
 
-控制器 player.post_swing 在主手挥动原版镐子标签、模组铜镐或 YSM 的 :pickaxe
-分类时播放 mine，其余主手挥动（ysm.swinging / ysm.swinging_arm）播放 hammer。
+四类挥动动作互相独立：
+  * 挥剑：不占用控制器，由 arm.animation.json 的 YSM 内置 swing:sword（副手
+    swing_offhand:sword、钉头锤 swing$minecraft:mace）自动播放；
+  * 挖矿：主手镐（#minecraft:pickaxes / :pickaxe / 模组铜镐）→ mine；
+  * 砍树：主手斧（:axe）→ chop；
+  * 收集：其余主手挥动（空手、铲、锄、其他模组物品等）→ gather，并显式排除
+    YSM 内置 swing:* 已接管的剑 / 长矛 / 骑枪 / 钓竿 / 投掷药水 / 钉头锤。
 
 角色主模型拆出 YSM 标准的 LeftHandLocator / RightHandLocator 并单独导出
 models/arm.json 作为第一人称手臂模型；原「银镐」角色骨骼不再进入主模型，
@@ -65,7 +71,7 @@ from PIL import Image
 
 from silver_bell_build import (ANIM_NAMES, ART, FACES, ROOT, bedrock_pivot,
                                bedrock_rotation, build_animations,
-                               decode_texture, fnum, write_or_backup)
+                               decode_texture, fnum, time_key, write_or_backup)
 
 PACK_DIR = ROOT / "art/ysm/silver_bell"
 ZIP_PATH = ROOT / "art/ysm/silver_bell.zip"
@@ -81,6 +87,8 @@ TEXTURE_OUT = PACK_DIR / "textures/银铃.png"
 # 取自 YSM 2.6.5 内置默认模型（ysm.json license: CC 0），按原字节放进包里。
 ARM_TEMPLATE = ROOT / "tools/ysm_default/arm.animation.json"
 TAC_TEMPLATE = ROOT / "tools/ysm_default/tac.animation.json"
+# 手写的挥动动作（砍树 chop / 收集 gather），关键帧用 bbmodel 坐标与骨骼名书写。
+ACTIONS_PATH = ROOT / "tools/ysm_actions.json"
 
 ATLAS_W, ATLAS_H = 1024, 512
 TEX_SCALE = 2           # 256² → 512²，两图并排
@@ -172,7 +180,10 @@ TAC_TEMPLATE_REQUIRED = {
 }
 
 ANIM_DISPLAY = {ascii_name: chinese for chinese, ascii_name in ANIM_NAMES.items()}
-AUTO_ANIMATION_ORDER = ("idle_whale", "walk", "run", "mine", "hammer")
+AUTO_ANIMATION_ORDER = ("idle_whale", "walk", "run")
+# 控制器驱动的三类一次性挥动动作：挖矿 / 砍树 / 收集（挥剑交给 YSM 内置 swing:sword）
+SWING_ACTIONS = ("mine", "chop", "gather")
+AUTHORED_ACTIONS = ("chop", "gather")
 WHEEL_ANIMATIONS = tuple(
     name for name in ANIM_DISPLAY if name not in {"walk", "run", "mine", "hammer"}
 )
@@ -194,6 +205,47 @@ def _remap_animation_bones(animations):
             assert target not in remapped, f"重映射后骨骼名重复: {target}"
             remapped[target] = channels
         animation["bones"] = remapped
+
+
+def load_authored_actions(path):
+    """读取 tools/ysm_actions.json 的手写关键帧 → YSM 动画片段。
+
+    关键帧按 bbmodel 内部坐标与骨骼名书写（与 bbmodel 动画一致），这里按
+    build_animations 的同一约定换算成 Bedrock JSON 空间：rotation 取
+    [-x, -y, z]、position 取 [-x, y, z]，骨骼名留给 _remap_animation_bones 统一改。
+    要求每个通道从 0 秒到片尾都是全零，保证控制器进出状态时平滑接回待机/手持姿态。
+    """
+    document = json.loads(path.read_text(encoding="utf-8"))
+    clips = {}
+    for name, clip in document.items():
+        assert name not in clips, f"手写动作重名: {name}"
+        length = float(clip["length"])
+        assert length > 0, f"{name} 时长非法"
+        bones = {}
+        for bone, channels in clip["bones"].items():
+            entry = bones.setdefault(bone, {})
+            for channel, frames in channels.items():
+                assert channel in ("rotation", "position"), \
+                    f"{name}/{bone} 不支持的通道 {channel}"
+                parsed = sorted((float(t), [float(v) for v in vec])
+                                for t, vec in frames.items())
+                assert parsed[0][0] == 0.0 and parsed[-1][0] == length, \
+                    f"{name}/{bone}/{channel} 关键帧必须覆盖 0..{length}"
+                assert all(abs(v) < 1e-9 for v in parsed[0][1]) and \
+                    all(abs(v) < 1e-9 for v in parsed[-1][1]), \
+                    f"{name}/{bone}/{channel} 首尾关键帧必须归零"
+                out = {}
+                for t, vec in parsed:
+                    assert len(vec) == 3, f"{name}/{bone}/{channel} 向量长度错误"
+                    x, y, z = (fnum(v) for v in vec)
+                    if channel == "rotation":
+                        vector = [fnum(-x), fnum(-y), fnum(z)]
+                    else:
+                        vector = [fnum(-x), fnum(y), fnum(z)]
+                    out[time_key(t)] = {"vector": vector, "easing": "catmullrom"}
+                entry[channel] = out
+        clips[name] = {"loop": False, "animation_length": fnum(length), "bones": bones}
+    return clips
 
 
 def _uv_summary(values):
@@ -684,6 +736,21 @@ def validate(geometry, anims, stats):
     return cubes
 
 
+# YSM 内置 arm.animation.json 的 swing:* 条件动作已经接管的物品分类，收集动作要排除它们，
+# 避免控制器与内置挥动动作叠在一起。
+GATHER_SWING_EXCLUSIONS = (
+    ":sword", ":spear", ":lance", ":fishing_rod", ":throwable_potion",
+    "$minecraft:mace",
+)
+MINE_SWING_CONDITION = (
+    "ctrl.swing('mainhand', '#minecraft:pickaxes') || ctrl.swing('mainhand', ':pickaxe')"
+    " || ctrl.swing('mainhand', '$apocalypse_zombies:copper_pickaxe')"
+)
+CHOP_SWING_CONDITION = "ctrl.swing('mainhand', ':axe')"
+GATHER_SWING_CONDITION = "ysm.swinging && ysm.swinging_arm == 0" + "".join(
+    f" && !ctrl.swing('mainhand', '{item}')" for item in GATHER_SWING_EXCLUSIONS)
+
+
 def build_swing_controller():
     return {
         "format_version": "1.19.0",
@@ -693,19 +760,18 @@ def build_swing_controller():
                     "default": {
                         "animations": ["empty"],
                         "transitions": [
-                            {"mine": "ctrl.swing('mainhand', '#minecraft:pickaxes') || ctrl.swing('mainhand', ':pickaxe') || ctrl.swing('mainhand', '$apocalypse_zombies:copper_pickaxe')"},
-                            {"attack": "ysm.swinging && ysm.swinging_arm == 0"},
+                            {"mine": MINE_SWING_CONDITION},
+                            {"chop": CHOP_SWING_CONDITION},
+                            {"gather": GATHER_SWING_CONDITION},
                         ],
                     },
-                    "mine": {
-                        "animations": ["mine"],
-                        "transitions": [{"default": "q.all_animations_finished"}],
-                        "blend_transition": 0.05,
-                    },
-                    "attack": {
-                        "animations": ["hammer"],
-                        "transitions": [{"default": "q.all_animations_finished"}],
-                        "blend_transition": 0.05,
+                    **{
+                        action: {
+                            "animations": [action],
+                            "transitions": [{"default": "q.all_animations_finished"}],
+                            "blend_transition": 0.05,
+                        }
+                        for action in SWING_ACTIONS
                     },
                 },
             },
@@ -717,22 +783,34 @@ def validate_controller(controller, animation_names):
     controllers = controller["animation_controllers"]
     assert set(controllers) == {"player.post_swing"}, "挥手控制器集合不正确"
     states = controllers["player.post_swing"]["states"]
-    assert set(states) == {"default", "mine", "attack"}, "挥手控制器状态不正确"
+    assert set(states) == {"default", *SWING_ACTIONS}, "挥手控制器状态不正确"
     for state_name, state in states.items():
         assert set(state.get("animations", [])) <= animation_names, \
             f"{state_name} 控制器引用了未定义的动画"
+    for action in SWING_ACTIONS:
+        assert states[action]["animations"] == [action], f"{action} 状态必须播放同名动画"
+        assert states[action]["transitions"] == [{"default": "q.all_animations_finished"}], \
+            f"{action} 状态必须播完回到 default"
     transitions = states["default"].get("transitions", [])
-    assert [next(iter(entry)) for entry in transitions] == ["mine", "attack"], \
-        "镐子挖掘必须先于通用攻击匹配"
-    assert ("#minecraft:pickaxes" in transitions[0]["mine"]
-            and ":pickaxe" in transitions[0]["mine"]
-            and "$apocalypse_zombies:copper_pickaxe" in transitions[0]["mine"]), \
+    assert [next(iter(entry)) for entry in transitions] == list(SWING_ACTIONS), \
+        "挥动状态顺序必须是 挖矿 → 砍树 → 收集"
+    mine_cond = transitions[0]["mine"]
+    assert ("#minecraft:pickaxes" in mine_cond
+            and ":pickaxe'" in mine_cond
+            and "$apocalypse_zombies:copper_pickaxe" in mine_cond), \
         "挖掘状态必须覆盖原版镐子标签、YSM 镐分类和模组铜镐"
-    assert "ctrl.swing('mainhand'" in transitions[0]["mine"], \
-        "挖掘状态必须检测主手挥动"
-    assert ("ysm.swinging" in transitions[1]["attack"]
-            and "ysm.swinging_arm" in transitions[1]["attack"]), \
-        "通用攻击状态必须检测玩家主手挥动"
+    assert "ctrl.swing('mainhand'" in mine_cond, "挖掘状态必须检测主手挥动"
+    chop_cond = transitions[1]["chop"]
+    assert CHOP_SWING_CONDITION == chop_cond and ":axe'" in chop_cond, \
+        "砍树状态必须检测主手斧分类"
+    gather_cond = transitions[2]["gather"]
+    assert "ysm.swinging" in gather_cond and "ysm.swinging_arm" in gather_cond, \
+        "收集状态必须检测玩家主手挥动"
+    for item in GATHER_SWING_EXCLUSIONS:
+        assert f"!ctrl.swing('mainhand', '{item}')" in gather_cond, \
+            f"收集状态必须排除 YSM 内置挥动已接管的 {item}"
+    assert ":sword'" in gather_cond and ":axe'" not in gather_cond, \
+        "挥剑交给内置 swing:sword，不能落入收集状态"
 
 
 def build_manifest(anims, height_scale):
@@ -821,18 +899,21 @@ def main():
     assert len(model["textures"]) == 2, "预期两张内嵌贴图"
 
     built = build_animations(model)["animations"]
+    authored = load_authored_actions(ACTIONS_PATH)
+    assert set(authored) == set(AUTHORED_ACTIONS), \
+        f"手写动作集合不匹配: {sorted(authored)}"
+    for name in authored:
+        assert name not in built, f"手写动作与 bbmodel 动画重名: {name}"
+        built[name] = authored[name]
     _remap_animation_bones(built)
     main_clips = {
-        name: deepcopy(built[name])
-        for name in AUTO_ANIMATION_ORDER
+        "idle": deepcopy(built["idle_whale"]),
+        "walk": deepcopy(built["walk"]),
+        "run": deepcopy(built["run"]),
     }
-    main_clips["idle"] = main_clips.pop("idle_whale")
-    main_clips["walk"] = deepcopy(built["walk"])
-    main_clips["run"] = deepcopy(built["run"])
-    main_clips["attack"] = deepcopy(main_clips["hammer"])
-    main_clips["mine"]["loop"] = False
-    main_clips["hammer"]["loop"] = False
-    main_clips["attack"]["loop"] = False
+    for action in SWING_ACTIONS:
+        main_clips[action] = deepcopy(built[action])
+        main_clips[action]["loop"] = False
     main_clips["empty"] = {"loop": True, "animation_length": 1.0}
     extra_clips = {
         name: deepcopy(built[name])
@@ -907,7 +988,8 @@ def main():
           f"tex1 面 {stats['tex1']}；顶点 UV 偏移 ≤{stats['uv_dev']:.1f}px / "
           f"平行四边形误差 {stats['approx']:.4f} 单位 / 角点残差 {stats['fit']:.4f} 单位")
     print(f"模型高 {height_blocks:.3f} 格 → height_scale {height_scale}；"
-          f"图集 {ATLAS_W}x{ATLAS_H}；自动 idle/walk/run/mine/hammer；轮盘 {len(extra_clips)} 段；"
+          f"图集 {ATLAS_W}x{ATLAS_H}；自动 idle/walk/run；挥动 slash(内置)/mine/chop/gather；"
+          f"轮盘 {len(extra_clips)} 段；"
           f"arm/tac 默认动作 {len(json.loads(arm_anim_bytes)['animations'])}/"
           f"{len(json.loads(tac_anim_bytes)['animations'])} 段")
 

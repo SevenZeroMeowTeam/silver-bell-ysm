@@ -20,9 +20,20 @@ zip 根目录含九个文件：`ysm.json`、`models/main.json`、`models/arm.jso
 
 ## 动画规则
 - 自动状态：静止播 `idle`；走路播 `walk`；奔跑播 `run`。
-- 主手挥动：主手拿镐（原版 `#minecraft:pickaxes`、YSM `:pickaxe` 分类或
-  `apocalypse_zombies:copper_pickaxe`）触发一次 `mine`；其他主手挥动触发一次
-  `hammer`。播完由 `q.all_animations_finished` 回到自动状态。
+- **四类独立挥动动作**（`player.post_swing` 控制器 + YSM 内置条件动画）：
+  - **挥剑**：主手剑由 `arm.animation.json` 内置的 `swing:sword` 直接播放横斩/上挑
+    连段（不占控制器，也不落入收集动作；钉头锤 `swing$minecraft:mace`、副手剑
+    `swing_offhand:sword` 同理）；
+  - **挖矿**：主手拿镐（原版 `#minecraft:pickaxes`、YSM `:pickaxe` 分类或
+    `apocalypse_zombies:copper_pickaxe`）触发一次 `mine`（bbmodel 的「采矿 · 银镐」，
+    1.48s，循环片段改为一次性）；
+  - **砍树**：主手拿斧（`:axe`）触发一次 `chop`（举斧过肩下劈，0.85s，手写关键帧）；
+  - **收集**：其余主手挥动（空手、铲、锄、其他模组物品）触发一次 `gather`
+    （俯身探手拾取再收手，0.9s，手写关键帧）；条件里显式排除 `:sword`、`:spear`、
+    `:lance`、`:fishing_rod`、`:throwable_potion`、`$minecraft:mace`，避免与内置
+    `swing:*` 叠加。
+  控制器动作播完由 `q.all_animations_finished` 回到自动状态。bbmodel 的
+  「敲打 · 工锤」（`hammer`）不再用于攻击，也不再导出到包里。
 - 轮盘（`extra_animation`）共 8 段：`water`、`sleep_in`、`sleep_breath`、
   `idle_snack`、`idle_nap`、`idle_book`、`idle_whale`、`dance`，仅手动从轮盘选择。
   移动键按下时 YSM 会停止轮盘动作并回到走/跑状态动画（Alt+L 可锁定轮盘动画）。
@@ -52,11 +63,11 @@ py tools/silver_bell_ysm.py --check    # 只校验与盘上产物是否一致，
 | `silver_bell/ysm.json` | spec 2 清单：`height_scale`/`width_scale` 0.84、8 段轮盘动作中文名；`files.player.animation` = main / extra / arm / tac |
 | `silver_bell/models/main.json` | `geometry.silver_bell`，127 骨（YSM 默认骨架 + 8 个传力空骨）；839 个原方块 + 8784 个网格烘焙块；银镐已拆出主模型 |
 | `silver_bell/models/arm.json` | YSM 第一人称专用手臂，6 骨（`LeftArm`/`LeftForeArm`/`LeftHandLocator` 与右侧），拍平了主模型的 `LeftHand`/`RightHand` 传力骨 |
-| `silver_bell/animations/main.animation.json` | 自动状态 idle / walk / run 与一次性 mine / hammer / attack，加 `empty`（骨骼名已改写为 YSM 默认骨架名） |
+| `silver_bell/animations/main.animation.json` | 自动状态 idle / walk / run，一次性挥动 mine / chop / gather，加 `empty`（骨骼名已改写为 YSM 默认骨架名；`chop`/`gather` 来自 `tools/ysm_actions.json`） |
 | `silver_bell/animations/extra.animation.json` | 8 段轮盘动作（water/sleep_in/sleep_breath/idle_snack/idle_nap/idle_book/idle_whale/dance） |
-| `silver_bell/animations/arm.animation.json` | YSM 内置默认模型（CC0）的 57 段手持条件动作，原字节复制 |
+| `silver_bell/animations/arm.animation.json` | YSM 内置默认模型（CC0）的 57 段手持条件动作（含 `swing:sword` 等挥剑动作），原字节复制 |
 | `silver_bell/animations/tac.animation.json` | YSM 内置默认模型（CC0）的 64 段枪械条件动作，原字节复制 |
-| `silver_bell/controller/main.animation_controllers.json` | `player.post_swing`：主手挥镐/挥动触发 mine 或 hammer |
+| `silver_bell/controller/main.animation_controllers.json` | `player.post_swing`：镐 → mine、斧 → chop、其余挥动 → gather（排除内置 swing 已接管的分类） |
 | `silver_bell/textures/银铃.png` | 1024×512 图集；tex0 最近邻放大，tex1 的 106×104 蓝鲸区域 Lanczos 平滑 |
 | `silver_bell.zip` | 上面九个文件的确定性打包（固定时间戳，可复现，可直接导入 YSM） |
 
@@ -92,8 +103,14 @@ py tools/silver_bell_ysm.py --check    # 只校验与盘上产物是否一致，
 - 角色主模型不再包含 `银镐` 骨，避免 YSM 在 `RightHandLocator` 挂真实 ItemStack 时
   重复显示内置镐子；`left_wrist_retrieval` / `right_wrist_retrieval` 重命名为 YSM
   标准的 `LeftHandLocator` / `RightHandLocator`。
-- 控制器中通用攻击判断使用 `ysm.swinging && ysm.swinging_arm == 0`（YSM 2.6.5 内置
-  query）；旧的 `v.swing_hand` 变量并无内置赋值来源，不能作为触发条件。
+- 控制器的收集判断使用 `ysm.swinging && ysm.swinging_arm == 0` 再逐个 `!ctrl.swing(...)`
+  排除 YSM 内置 `swing:*` 已接管的分类（YSM 2.6.5 的 `ctrl.swing(hand, arg)` 支持
+  `#tag` / `:分类` / `$物品` 三种匹配，`!` 为 Molang 逻辑非）；旧的 `v.swing_hand`
+  变量无内置赋值来源，不能作为触发条件。
+- `chop` / `gather` 在 `tools/ysm_actions.json` 里按 bbmodel 内部坐标手写（rotation 取
+  负 x/负 y 换算到 Bedrock JSON 空间，与 bbmodel 动画同规则），每个通道首尾关键帧
+  必须归零，方便与待机/手持姿态平滑衔接；`hammer`（敲打 · 工锤）留在 bbmodel 源文件，
+  不再导出到 main/extra。
 - `sleep_in` / `idle_nap` 不循环，其余循环；`step` 缓动在 YSM 里退化为线性。
 - 本模型不含 hurt/death/ride 等专用剪辑。
 - 跳舞动画里有一个 `effects` animator 不对应任何骨骼，转换器会跳过并打印警告，属正常。
@@ -104,7 +121,10 @@ py tools/silver_bell_ysm.py --check    # 只校验与盘上产物是否一致，
 - 结构自检：127 骨名唯一、父骨骼存在、逐面 UV 落在 1024×512 内且尺寸非零、
   动画骨骼引用存在（允许动画引用已拆出的 `银镐`）、`approx/fit/uv_dev` 上限、
   鲸鱼网格（`小鲸鱼刺绣围裙` / `蓝鲸弯尾` / `鲸尾分叉鳍`）专属 UV ≤2px、
-  全部鲸体方块厚度 = `WHALE_THICKNESS`、鲸鱼缩放峰值上限。
+  全部鲸体方块厚度 = `WHALE_THICKNESS`、鲸鱼缩放峰值上限、控制器状态/条件与
+  手写动作首尾归零。
 - Forge 1.20.1 / YSM 2.6.5 实机验证（2026-12-20）：迷你蓝鲸为清晰像素小人；
   主手钻石剑/弓、副手盾/铁剑姿态随物品切换；Superb Warfare AK-47 触发 `tac:hold:rifle`
-  持枪姿态；第一人称手臂渲染与内置默认模型行为一致。
+  持枪姿态；第一人称手臂渲染与内置默认模型行为一致；挥剑（钻石剑 → 内置 `swing:sword`
+  横斩）、挖矿（钻石镐 → `mine` 举镐）、砍树（钻石斧 → `chop` 举斧下劈）、收集
+  （铁锹/空手 → `gather` 俯身拾取）四个动作各自独立触发。
