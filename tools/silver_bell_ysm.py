@@ -45,16 +45,9 @@ YSM 一个皮肤只认一张贴图，所以两张 256² 并成 1024×512 图集�
 本文件里所有离线几何推算（裙摆净空、睡觉收腿）都按 ENGINE_SIGN 换算；手写的
 外张角 / 屈膝角都先写成「引擎有效角度」，再取反写进 JSON。
 
-裙摆与手持物：钟形裙很宽，手臂自然下垂时手正好贴在裙腰表面，任何手持物都会从裙摆
-侧面穿出来。主模型在 Left/RightArm 上方各插一层只存在于主模型的空骨 LeftArmRest /
-RightArmRest，让第三人称手臂总共外张 30°（ARM_REST_TOTAL_DEG），手离开裙腰。
-  * 走路 / 跑步 / 手写挥动（mine、chop、gather、jump、fly）保持外张——手里是没有持有
-    姿态的物品（方块等）时也不会蹭到裙摆；
-  * 入睡、轮盘等 bbmodel 原动作把外张回收到原作者的 11°，保持原姿态；
-  * arm / tac 模板里动了上臂的片段把外张回收成 YSM 默认模型的 18°（模板按它设计，
-    双手持枪等姿态原样成立），没动的手臂保持外张。
-回收通道只写在这两个空骨上：第一人称手臂模型（arm.json）没有它们，同一份 arm / tac
-动画在第一人称里不受影响。只外张、不前抬——前抬会让模板姿态整体歪掉。
+手臂：静止姿态直接用 YSM 自带默认模型的配置（只绕 Z 轴外张 18°，
+apply_vanilla_arm_rest），arm / tac 模板动作按它设计、原样套用，不做任何额外的偏移或
+抵消——额外的手臂前抬 / 外张都会让模板姿态整体歪掉。
 睡觉不再缩放裙摆：bbmodel 原睡姿是仰躺、腿伸直，小腿会从裙摆开口伸出去，这里在
 躺下阶段叠加屈膝把小腿收回裙内（apply_sleep_legs）。
 
@@ -235,20 +228,10 @@ SLEEP_LEG_FOOT_DEG = -30.0
 # 收腿时机：Root 完全下沉前 0.5s 开始、下沉后 SLEEP_LEG_RAMP_SECONDS 结束；
 # 身体基本躺平后再屈膝，过渡帧里脚不会从裙摆上沿冒出来。
 SLEEP_LEG_RAMP_SECONDS = 1.2
-# 手臂静止外张：钟形裙很宽，手臂自然下垂时手正贴在裙腰表面。在 Left/RightArm 上方各插一层
-# 只存在于主模型的空骨（LeftArmRest / RightArmRest，pivot 同肩关节），第三人称手臂总共外张
-# ARM_REST_TOTAL_DEG。只外张、不前抬：YSM 自带默认模型的手臂静止外张 18°、没有前抬，
-# arm / tac 模板动作（双手持枪等）都是按它设计的，前抬会让模板姿态整体歪掉。
-# 抵消时只改空骨的通道：第一人称手臂模型（arm.json）没有这个骨，同一份 arm / tac 动画在
-# 第一人称里不受影响。
-ARM_REST_TOTAL_DEG = 30.0
+# 手臂静止姿态直接用 YSM 自带默认模型的配置：只绕 Z 轴外张 18°，不加任何额外偏移。
+# arm / tac 模板动作（持剑 / 持枪 / 进食等）都是按这个静止姿态设计的，原样套用即可；
+# 额外的前抬 / 外张都会让模板姿态整体歪掉（左手离开护木），所以手臂这边不做自定义。
 YSM_DEFAULT_ARM_OUTWARD_DEG = 18.0
-ARM_REST_BONES = {"LeftArm": "LeftArmRest", "RightArm": "RightArmRest"}
-# 保持外张偏移的片段：走跑 / 手写挥动时手里没有持有姿态的物品（方块等）才不会蹭到裙摆。
-# 其余 bbmodel 原动作（入睡、轮盘）在 compensate_arm_rest 里抵消偏移，保持原作者的手臂姿态。
-ARM_REST_KEEP_CLIPS = ("walk", "run", "mine", "chop", "gather", "jump", "fly")
-# 从 tac 模板深拷贝的末日铃兰持枪片段（在 main 动画文件里），按模板规则抵消
-AZ_GUN_CLIPS = ("az_gun_hold", "az_gun_run")
 # 副手物品挂在 LeftHand → LeftItemAnchor → LeftHandLocator；双手持枪时把空骨缩放到 0，
 # 模板动作不会去改这个骨，也就不会被副手持有动作覆盖回来。
 OFFHAND_ANCHOR_BONE = "LeftItemAnchor"
@@ -1106,66 +1089,18 @@ def apply_skirt_flare(geometry):
                 cube["size"][0] = fnum(width * PANEL_WIDTH_SCALE)
 
 
-def apply_arm_rest(geometry):
-    """在 Left/RightArm 上方插入外张空骨，第三人称手臂总共外张 ARM_REST_TOTAL_DEG。
+def apply_vanilla_arm_rest(geometry):
+    """手臂静止姿态改成 YSM 自带默认模型的配置：只绕 Z 轴外张 18°，不加任何额外偏移。
 
-    返回 {空骨名: (相对原模型新增的外张角度, JSON 符号)}，供抵消时使用。
+    arm / tac 模板动作是按这个静止姿态设计的，原样套用即可；bbmodel 原动作按 11° 设计，
+    差 7° 在视觉上可以忽略。
     """
-    bones = geometry["minecraft:geometry"][0]["bones"]
-    by_name = {bone["name"]: bone for bone in bones}
-    deltas = {}
-    for arm_name, rest_name in ARM_REST_BONES.items():
-        arm = by_name[arm_name]
-        assert rest_name not in by_name, f"外张空骨 {rest_name} 重名"
-        rotation = arm.get("rotation", (0.0, 0.0, 0.0))
+    bones = {bone["name"]: bone for bone in geometry["minecraft:geometry"][0]["bones"]}
+    for arm_name, direction in (("LeftArm", -1.0), ("RightArm", 1.0)):
+        rotation = bones[arm_name].get("rotation", (0.0, 0.0, 0.0))
         assert float(rotation[0]) == 0.0 and float(rotation[1]) == 0.0, \
-            f"{arm_name} 的静止旋转应只绕 Z 轴，否则外张不能单独叠加"
-        direction = -1.0 if float(rotation[2]) < 0.0 else 1.0     # JSON 里负值 = 向外（左臂）
-        delta = fnum(ARM_REST_TOTAL_DEG - abs(float(rotation[2])))
-        assert delta > 0.0, f"{arm_name} 原外张角已超过 {ARM_REST_TOTAL_DEG}"
-        bones.append({"name": rest_name, "parent": arm["parent"], "pivot": list(arm["pivot"]),
-                      "rotation": [0.0, 0.0, fnum(direction * delta)]})
-        arm["parent"] = rest_name
-        deltas[rest_name] = (delta, direction)
-    assert len({delta for delta, _ in deltas.values()}) == 1, "左右臂原外张角不对称"
-    return deltas
-
-
-def _arm_rest_channel(deltas, rest_name, cancel):
-    """外张空骨的回收通道：JSON 值与静止偏移相反。"""
-    _, direction = deltas[rest_name]
-    return {"rotation": [0.0, 0.0, fnum(-direction * cancel)]}
-
-
-def compensate_arm_rest(clips, names, deltas, cancel):
-    """在这些 bbmodel 片段里把手臂外张空骨往回收 cancel（两侧都回收），保持原作者的手臂姿态。"""
-    for name in names:
-        clip = clips.get(name)
-        if not clip:
-            continue
-        bones = clip.setdefault("bones", {})
-        for rest_name in ARM_REST_BONES.values():
-            bones[rest_name] = _arm_rest_channel(deltas, rest_name, cancel)
-
-
-def compensate_template_arm_rest(doc, deltas):
-    """arm / tac 模板里动了上臂的片段：把外张空骨转回 YSM 默认模型的外张角，模板姿态原样成立。
-
-    只回收片段自己动了上臂的那一侧，没动的手臂保持外张；通道加在只存在于主模型的空骨上，
-    第一人称手臂模型会忽略。返回处理过的片段名。
-    """
-    cancel = ARM_REST_TOTAL_DEG - YSM_DEFAULT_ARM_OUTWARD_DEG
-    done = []
-    for name, anim in doc["animations"].items():
-        bones = anim.setdefault("bones", {})
-        touched = False
-        for arm_name, rest_name in ARM_REST_BONES.items():
-            if arm_name in bones:
-                bones[rest_name] = _arm_rest_channel(deltas, rest_name, cancel)
-                touched = True
-        if touched:
-            done.append(name)
-    return done
+            f"{arm_name} 的静止旋转应只绕 Z 轴"
+        bones[arm_name]["rotation"] = [0.0, 0.0, fnum(direction * YSM_DEFAULT_ARM_OUTWARD_DEG)]
 
 
 def insert_offhand_anchor(geometry):
@@ -1188,35 +1123,6 @@ def hide_offhand_in_two_handed(doc, extra_names=()):
             anim.setdefault("bones", {})[OFFHAND_ANCHOR_BONE] = {"scale": [0.0, 0.0, 0.0]}
             hidden.append(name)
     return hidden
-
-
-def validate_arm_rest(bones_by_name, deltas, docs):
-    """外张空骨结构正确，且模板里动了上臂的片段都带了对应的回收通道。"""
-    for arm_name, rest_name in ARM_REST_BONES.items():
-        arm, rest = bones_by_name[arm_name], bones_by_name[rest_name]
-        assert arm["parent"] == rest_name and rest["pivot"] == arm["pivot"], \
-            f"{rest_name} 必须是 {arm_name} 的父骨骼且 pivot 相同"
-        delta, direction = deltas[rest_name]
-        assert float(rest["rotation"][2]) == fnum(direction * delta)
-    for doc in docs:
-        for name, anim in doc["animations"].items():
-            bones = anim.get("bones", {})
-            for arm_name, rest_name in ARM_REST_BONES.items():
-                assert (arm_name in bones) == (rest_name in bones), \
-                    f"{name} 动了 {arm_name} 却没有回收 {rest_name} 的外张（或相反）"
-
-
-def validate_built_arm_rest(*clip_docs):
-    """main / extra 片段：保持外张的片段不带回收通道，其余片段两侧都回收。"""
-    for clips in clip_docs:
-        for name, clip in clips.items():
-            bones = clip.get("bones", {})
-            rest_bones = {rest_name for rest_name in ARM_REST_BONES.values() if rest_name in bones}
-            if name in ARM_REST_KEEP_CLIPS or name in ("idle", "empty"):
-                assert not rest_bones, f"{name} 应保持手臂外张"
-            else:
-                assert rest_bones == set(ARM_REST_BONES.values()), \
-                    f"{name} 必须两侧都回收手臂外张"
 
 
 def _bend_bone_x(clip, bone, degrees, ramp=None):
@@ -1593,9 +1499,8 @@ def main():
     restructure_ysm_skeleton(geometry)
     insert_offhand_anchor(geometry)
     apply_skirt_flare(geometry)
-    arm_rest = apply_arm_rest(geometry)
+    apply_vanilla_arm_rest(geometry)
     move_hand_cubes_to_hands(geometry)
-    full_cancel = next(iter(arm_rest.values()))[0]
 
     built = build_animations(model)["animations"]
     authored = load_authored_actions(ACTIONS_PATH)
@@ -1606,10 +1511,8 @@ def main():
             assert name in AUTHORED_OVERRIDES, f"手写动作与 bbmodel 动画重名: {name}"
         built[name] = authored[name]
     _remap_animation_bones(built)
-    # 熟睡收腿（裙摆不缩放）；走跑 / 手写挥动保持手臂外张，其余 bbmodel 动作回收外张，保持原姿态。
+    # 熟睡收腿（裙摆不缩放）。
     apply_sleep_legs(built)
-    compensate_arm_rest(built, [name for name in built if name not in ARM_REST_KEEP_CLIPS],
-                        arm_rest, full_cancel)
     # 待机状态留给控制器播放「戴眼罩入睡 → 熟睡呼吸」，主状态动画 idle 置空；
     # 其余 walk/run/jump/fly 仍由 YSM 自动主状态播放。
     main_clips = {
@@ -1640,9 +1543,6 @@ def main():
     main_clips["az_gun_run"] = az_run
     for name in ("az_gun_hold", "az_gun_run"):
         main_clips[name].setdefault("bones", {})[OFFHAND_ANCHOR_BONE] = {"scale": [0.0, 0.0, 0.0]}
-    # 与 TaCZ 模板一致：回收外张到 YSM 默认模型的角度，持枪姿态原样成立
-    compensate_arm_rest(main_clips, AZ_GUN_CLIPS, arm_rest,
-                        ARM_REST_TOTAL_DEG - YSM_DEFAULT_ARM_OUTWARD_DEG)
     apply_run_legs(main_clips)
     apply_skirt_wind(main_clips)
     extra_clips = {
@@ -1652,7 +1552,6 @@ def main():
     main_anims = {"format_version": "1.8.0", "animations": main_clips}
     extra_anims = {"format_version": "1.8.0", "animations": extra_clips}
     validate_keyframes({**main_clips, **extra_clips})
-    validate_built_arm_rest(main_clips, extra_clips)
     controller = build_swing_controller()
     validate_controller(controller, set(main_clips), set(tac_template_doc["animations"]))
 
@@ -1671,15 +1570,11 @@ def main():
         "主模型缺少 YSM 手持物定位骨骼"
     arm_doc = json.loads(load_template(ARM_TEMPLATE, ARM_TEMPLATE_EXTRA_BONES,
                                        ARM_TEMPLATE_REQUIRED, bone_names).decode("utf-8"))
-    # 原样套用 YSM 内置默认模型的手臂 / 枪械动作：动了上臂的片段回收外张，姿态与默认模型一致
-    compensate_template_arm_rest(arm_doc, arm_rest)
-    validate_arm_rest({bone["name"]: bone for bone in geometry["minecraft:geometry"][0]["bones"]},
-                      arm_rest, (arm_doc,))
+    # 原样套用 YSM 内置默认模型的手臂 / 枪械动作（不做任何修改）
     arm_anim_bytes = json.dumps(arm_doc, ensure_ascii=False,
                                 separators=(",", ":")).encode("utf-8")
     tac_doc = json.loads(load_template(TAC_TEMPLATE, TAC_TEMPLATE_EXTRA_BONES,
                                        TAC_TEMPLATE_REQUIRED, bone_names).decode("utf-8"))
-    compensate_template_arm_rest(tac_doc, arm_rest)
     # 双手持枪条目隐藏副手物品（空骨缩放 0，不会被副手持有动作覆盖）
     two_handed = hide_offhand_in_two_handed(tac_doc)
     assert OFFHAND_ANCHOR_BONE in bone_names, "主模型缺少副手空骨"
@@ -1688,8 +1583,6 @@ def main():
         for name in two_handed), "双手持枪条目必须隐藏副手物品"
     assert not any(name in two_handed for name in ("tac:hold:pistol", "tac:aim:pistol")), \
         "单手枪械条目不能隐藏副手物品"
-    validate_arm_rest({bone["name"]: bone for bone in geometry["minecraft:geometry"][0]["bones"]},
-                      arm_rest, (tac_doc,))
     tac_anim_bytes = json.dumps(tac_doc, ensure_ascii=False,
                                 separators=(",", ":")).encode("utf-8")
     whale_records, other_records = [], []

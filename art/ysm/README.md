@@ -32,15 +32,11 @@ zip 根目录含十一个文件：`ysm.json`、`models/main.json`、`models/arm.
 - **裙摆蓬松 + 风摆**：`裙摆随动_00..15` 共 16 片面板静止外张 10°（引擎有效角度，
   JSON 写 -10），面板横向加宽 1.12 倍；`walk/run/jump/fly` 里叠加循环风摆
   （幅度 4.5°/5.5°/6.5°/6.5°，按面板索引错开相位），风摆 x 分量只向外张开。
-- **手持物全部显示、不穿裙**：没有白名单，原版与模组物品的第三人称手持模型都保留。
-  左右上臂各加一层只存在于主模型的外张空骨 `LeftArmRest` / `RightArmRest`
-  （pivot 同肩关节，JSON 旋转 [0, 0, ∓19]，叠在原模型手臂的 ∓11 上，第三人称共外张 30°）：
-  - `walk`/`run` 与手写挥动（`mine`/`chop`/`gather`/`jump`/`fly`）保持外张；
-  - 入睡、轮盘等 bbmodel 原动作把空骨回收 19°（回到原作者的 11°）；
-  - `arm`/`tac` 模板里动了上臂的片段把空骨回收 12°（= YSM 默认模型的 18°，模板按它
-    设计），没动的那一侧手臂保持外张；`az_gun_hold` / `az_gun_run` 同模板。
-  回收通道只写在这两个空骨上，第一人称手臂模型没有它们 → 同一份 `arm`/`tac` 动画在
-  第一人称不受影响。手部方块挂在 `Left/RightHand`（第一人称手臂挂在 `Left/RightForeArm`）。
+- **手持物全部显示；手臂完全套用 YSM 原版配置**：没有白名单，原版与模组物品的第三人称
+  手持模型都保留。手臂静止姿态直接用 YSM 自带默认模型的配置（`LeftArm` [0, 0, -18]、
+  `RightArm` [0, 0, 18]，`apply_vanilla_arm_rest`），`arm`/`tac` 模板动作按它设计、原样套用
+  （tac 只多了双手持枪条目的副手隐藏）。不做任何额外的偏移或抵消。手部方块挂在
+  `Left/RightHand`（第一人称手臂挂在 `Left/RightForeArm`）。
 - **双手持枪隐藏副手物品**：副手挂点链是 `LeftHand → LeftItemAnchor → LeftHandLocator`；
   `tac.animation.json` 里名字含 `:rifle`、`:rpg`、`minigun`、`m_2_hb`、`tac:melee:`
   的 45 段条目，以及 `az_gun_hold` / `az_gun_run`，把 `LeftItemAnchor` 缩放到 0。
@@ -93,22 +89,20 @@ py tools/silver_bell_ysm.py --check    # 只校验与盘上产物是否一致，
 ```
 
 几何流水线（`main()`）：`restructure_ysm_skeleton → insert_offhand_anchor →
-apply_skirt_flare → apply_arm_rest → move_hand_cubes_to_hands`；动画流水线：
-`_remap_animation_bones → apply_sleep_legs → compensate_arm_rest`（走跑 / 手写挥动保持
-外张，其余 bbmodel 片段两侧回收）；模板流水线：`load_template →
-compensate_template_arm_rest`（arm）与 `hide_offhand_in_two_handed →
-compensate_template_arm_rest`（tac）。
+apply_skirt_flare → apply_vanilla_arm_rest → move_hand_cubes_to_hands`；动画流水线：
+`_remap_animation_bones → apply_sleep_legs`，再组装 main / extra；模板：`load_template`
+（arm 原样）、`load_template → hide_offhand_in_two_handed`（tac）。
 
 ## 产物
 | 文件 | 内容 |
 |---|---|
 | `silver_bell/ysm.json` | spec 2 清单：`height_scale`/`width_scale` 0.84、`extra_animation` 的 `extra0..extra7` → 轮盘动画名；`files.player.animation` = main / extra / arm / tac |
-| `silver_bell/models/main.json` | `geometry.silver_bell`，130 骨（YSM 默认骨架 + 8 个传力空骨 + 副手空骨 `LeftItemAnchor` + 手臂外张空骨 `LeftArmRest`/`RightArmRest`）；839 个原方块 + 8784 个网格烘焙块；银镐已拆出主模型；手部方块挂在 `Left/RightHand` 而非定位骨上 |
+| `silver_bell/models/main.json` | `geometry.silver_bell`，128 骨（YSM 默认骨架 + 8 个传力空骨 + 副手空骨 `LeftItemAnchor`）；手臂静止旋转与 YSM 默认模型相同（[0, 0, ∓18]）；839 个原方块 + 8784 个网格烘焙块；银镐已拆出主模型；手部方块挂在 `Left/RightHand` 而非定位骨上 |
 | `silver_bell/models/arm.json` | YSM 第一人称专用手臂，6 骨（`LeftArm`/`LeftForeArm`/`LeftHandLocator` 与右侧），手部方块挂在 `Left/RightForeArm` 上 |
 | `silver_bell/animations/main.animation.json` | 13 段：`walk` / `run` / `jump` / `fly`（含裙摆风摆，`jump`/`fly` 来自 `tools/ysm_actions.json`）、一次性挥动 `mine` / `chop` / `gather`、待机睡觉 `sleep_intro_anim` / `sleep_breath_loop`、末日铃兰持枪 `az_gun_hold` / `az_gun_run`，以及空片段 `idle` / `empty` |
 | `silver_bell/animations/extra.animation.json` | 8 段轮盘动作（water/sleep_in/sleep_breath/idle_snack/idle_nap/idle_book/idle_whale/dance） |
-| `silver_bell/animations/arm.animation.json` | YSM 内置默认模型（CC0）的 57 段手持条件动作（含 `swing:sword` 等挥剑动作）；动了上臂的 55 段带对应一侧的外张回收通道 |
-| `silver_bell/animations/tac.animation.json` | YSM 内置默认模型（CC0）的 64 段枪械条件动作；动了上臂的 61 段带外张回收通道，其中 45 段双手持枪条目带 `LeftItemAnchor` 缩放 0 |
+| `silver_bell/animations/arm.animation.json` | YSM 内置默认模型（CC0）的 57 段手持条件动作（含 `swing:sword` 等挥剑动作），原样放入 |
+| `silver_bell/animations/tac.animation.json` | YSM 内置默认模型（CC0）的 64 段枪械条件动作；其中 45 段双手持枪条目带 `LeftItemAnchor` 缩放 0，其余原样 |
 | `silver_bell/controller/main.animation_controllers.json` | `player.post_swing`：末日铃兰枪械 → az_hold / az_run（持枪奔跑）；静止 → sleep_intro → sleeping；镐 → mine、斧 → chop、其余挥动 → gather（排除内置 swing 已接管的分类） |
 | `silver_bell/lang/zh_cn.json` / `en_us.json` | 轮盘 `properties.extra_animation.extra0..extra7` 的中文/英文显示名 |
 | `silver_bell/textures/银铃.png` | 1024×512 图集；tex0 最近邻放大，tex1 的 106×104 蓝鲸区域 Lanczos 平滑 |
@@ -177,16 +171,15 @@ compensate_template_arm_rest`（tac）。
   （0..amp），y/z 侧摆较小，既形成波浪又不会把裙摆甩进腿里。
 - 裙摆外张（`apply_skirt_flare`）：面板骨骼静止旋转写 `[-10, 0, 0]`（引擎有效 +10°，
   向外）；外张后裙脚相邻面板漏缝，面板方块沿 X（面板宽度方向）按中心加宽 1.12 倍。
-- 手臂外张空骨（`apply_arm_rest` / `compensate_arm_rest` / `compensate_template_arm_rest`）：
-  手部定位骨在 (±3.34, 17.41, -0.08)，与裙腰半径齐平，所以手持物必然穿裙。在 `Arm` 与
-  `LeftArm`/`RightArm` 之间各插一个零方块空骨（pivot 同肩关节），静止旋转 [0, 0, ∓19]，
-  叠在原模型手臂的 ∓11 上 = 第三人称共外张 30°；走跑时手部方块离裙摆外壳 ≥4.1u、定位骨
-  ≥5.7u、4u 手持物代理 ≥2.1u（离线按引擎约定推算）。回收靠空骨的旋转通道：bbmodel 原动作
-  +19（回到 11°），模板片段 +12（= YSM 默认模型手臂静止外张 18°，模板按它设计；偏到 30°
-  时双手持枪的左手会离开护木约 1.3u）。只外张、不前抬：前抬 30° 会让模板姿态整体歪掉。
-  第一人称手臂模型没有这两个空骨，同一份 `arm`/`tac` 动画在第一人称里不受影响。
-  YSM 的持有/使用/挥动手部动画优先级高于主动画，会**覆盖**主动画里同名骨骼的通道，
-  所以模板片段的回收通道不会和 bbmodel 片段的叠加成双重回收。
+- 手臂不做任何自定义偏移（教训）：手部定位骨在 (±3.34, 17.41, -0.08)，与裙腰半径齐平，
+  手持物贴着裙摆。试过两种避让都放弃——① 上臂前抬 30° + 外张：YSM 自带默认模型的手臂
+  静止外张 18°、没有前抬，`arm`/`tac` 模板按它设计，前抬后双手持枪的左手直接离开护木；
+  ② 只外张 30° 并在模板片段里按骨骼回收：姿态能对齐，但走跑时手臂张开得像 A-pose，
+  用户要求「完全用原版配置」。现在 `apply_vanilla_arm_rest` 把手臂静止旋转设成 YSM 默认
+  模型的 [0, 0, ∓18]（bbmodel 原动作按 11° 设计，差 7° 可忽略），模板原样套用。
+  代价：手持方块、火把这类没有持有姿态的物品走跑时仍可能蹭到裙子上沿。
+  另记两条 YSM 机制（官方 wiki）：手部条件动画优先级高于主动画、**按骨骼覆盖**同名通道
+  （不是相加）；`hold_mainhand:empty` 只在真正空手时播放，方块等未知物品没有任何持有动画。
 - 副手物品空骨（`insert_offhand_anchor` / `hide_offhand_in_two_handed`）：
   `LeftHandLocator` 的父骨骼改为新建空骨 `LeftItemAnchor`（pivot 同定位骨）。YSM 模板里
   `tac:run:rifle`、`tac:run:rpg`、`tac:melee:*` 本来就把 `LeftHandLocator` 缩到 0，但
@@ -210,14 +203,13 @@ compensate_template_arm_rest`（tac）。
 ## 核验口径
 - `--check` 字节级比对 12 个输出：YSM 清单、主模型、手臂模型、主动画、轮盘动画、
   手臂条件动画、枪械条件动画、攻击控制器、图集 PNG、中文/英文语言文件、ZIP。
-- 结构自检：130 骨名唯一、父骨骼存在、逐面 UV 落在 1024×512 内且尺寸非零、
+- 结构自检：128 骨名唯一、父骨骼存在、逐面 UV 落在 1024×512 内且尺寸非零、
   动画骨骼引用存在（允许动画引用已拆出的 `银镐`）、`approx/fit/uv_dev` 上限、
   鲸鱼网格（`小鲸鱼刺绣围裙` / `蓝鲸弯尾` / `鲸尾分叉鳍`）专属 UV ≤2px、
   全部鲸体方块厚度 = `WHALE_THICKNESS`、鲸鱼缩放峰值上限、控制器状态/条件
   （持枪 → 睡觉 → 挖矿 → 砍树 → 收集顺序与条件）、手写动作首尾归零（循环动作首尾一致）、
   全部关键帧时间非负、熟睡循环全程屈膝、全部自动状态（walk/run/jump/fly）逐帧
-  裙摆净空 ≥0.1u、`tac` 里双手持枪条目隐藏 `LeftItemAnchor` 而手枪持有/瞄准不隐藏、
-  外张空骨结构正确且模板里动了上臂的片段必带对应一侧的回收通道。
+  裙摆净空 ≥0.1u、`tac` 里双手持枪条目隐藏 `LeftItemAnchor` 而手枪持有/瞄准不隐藏。
 - Forge 1.20.1 / YSM 2.6.5 实机验证（2026-12-20，手持物白名单版本）：迷你蓝鲸为清晰
   像素小人；主手钻石剑/弓、副手盾/铁剑姿态随物品切换；Superb Warfare AK-47 / TaCZ
   触发 `tac:hold:rifle` 持枪姿态；第一人称手臂渲染与内置默认模型行为一致；末日铃兰
@@ -225,6 +217,9 @@ compensate_template_arm_rest`（tac）。
   手写 `mine` 举镐）、砍树（钻石斧 → `chop` 举斧下劈）、收集（铁锹/空手 → `gather`
   俯身拾取）四个动作各自独立触发，挖掘不再自动触发轮盘动作；跳跃/跑步腿部不穿裙、
   裙摆随风飘动。
-- 2026-12-22 版本（待机就地睡觉、裙摆不缩放靠屈膝收腿、裙摆外张、手臂外张空骨、双手持枪
-  隐藏副手物品）：离线校验与按引擎约定逐帧推算通过，游戏内确认了睡姿朝向与裙摆形态；
-  整批复验（持方块/剑走跑、睡姿小腿不外露、持枪时副手隐藏）尚未执行。
+- 2026-12-22 版本（待机就地睡觉、裙摆不缩放靠屈膝收腿、裙摆外张、手臂套用 YSM 原版配置、
+  双手持枪隐藏副手物品）：离线校验与按引擎约定逐帧推算通过；实机复验——站姿（M2HB 抵肩、
+  Trachelium 手枪握持、步枪低位持枪）；持 M2HB / TaCZ AK-47 / 弓走路与疾跑，腿不穿出裙面；
+  副手末地烛在 M2HB、AK-47 下隐藏、在 Trachelium 下显示；手持弓站定约 3 秒入睡、随后进入
+  熟睡循环，裙摆呈钟形罩住腿且不缩放；持枪站定不入睡（按设计）。第一人称手持物位置未复验
+  （`superbwarfare:handsome_goggles` 的第一人称彩虹滤镜）。
