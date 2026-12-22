@@ -41,15 +41,25 @@ YSM 一个皮肤只认一张贴图，所以两张 256² 并成 1024×512 图集�
     这两个模组时自动驱动；双手持枪（步枪 / 火箭筒 / 转管机枪等）的条目额外把
     LeftItemAnchor 缩放到 0，隐藏副手单手拿的物品。
 
-坐标约定：引擎实际使用的旋转是 JSON 值取反（(-x, -y, -z)，相当于转置旋转）。
-本文件里所有离线几何推算（裙摆净空、睡觉收腿）都按 ENGINE_SIGN 换算；手写的
-外张角 / 屈膝角都先写成「引擎有效角度」，再取反写进 JSON。
+坐标约定：引擎实际使用的旋转是 JSON 的 X、Z 取反、Y 不取反，按 Rz·Ry·Rx 合成
+（见 ENGINE_SIGN 处的实测依据；「三轴全取反」只对单轴旋转成立）。本文件里所有离线几何
+推算（裙摆净空、睡姿反解）都按 ENGINE_SIGN 换算；手写的外张角 / 屈膝角都先写成
+「引擎有效角度」，再按各轴符号换算写进 JSON。
 
 手臂：静止姿态直接用 YSM 自带默认模型的配置（只绕 Z 轴外张 18°，
 apply_vanilla_arm_rest），arm / tac 模板动作按它设计、原样套用，不做任何额外的偏移或
 抵消——额外的手臂前抬 / 外张都会让模板姿态整体歪掉。
-睡觉不再缩放裙摆：bbmodel 原睡姿是仰躺、腿伸直，小腿会从裙摆开口伸出去，这里在
-躺下阶段叠加屈膝把小腿收回裙内（apply_sleep_legs）。
+
+睡觉（apply_sleep_drape）：bbmodel 原睡姿是仰躺、腿伸直，还给裙摆叠了 0.5 倍缩放。
+这里去掉缩放，改成按「躺好后在世界里该指向哪、末端离地多高」给每片裙摆 / 腰间垂布 /
+发束 / 头纱 / 尾巴节定目标，用前向运动学逐根反解旋转（二分仰角让末端刚好贴地）：
+腿平放贴地、裙摆像折扇一样从腰部平摊开盖在腿上并铺到两侧地面、头发头纱向头顶两侧
+散到地面、尾巴搭在裙摆上。入睡片段在身体下沉的 2 秒里按世界空间插值采样成关键帧，
+途中布片末端贴地滑过去不穿地；循环片段全程保持。
+
+裙摆与耳朵的小动作：walk / run / jump / fly 叠加循环风摆，run 另加随步伐的上下起伏
+（apply_skirt_wind）；耳朵平时不动，只留一段只看 q.life_time 的 Molang 时间函数，隔一阵
+抖一下——原模型随步伐颠动、入睡抖动的耳朵关键帧全部去掉（apply_ear_twitch）。
 
 为了让 arm / tac 动作原样生效，主模型骨骼按 YSM 默认骨架命名：root → Root、
 body → UpperBody、head → Head、left_arm → LeftArm、left_forearm → LeftForeArm、
@@ -75,6 +85,7 @@ models/arm.json 作为第一人称手臂模型；原「银镐」角色骨骼不�
 """
 import json
 import math
+import re
 import sys
 import zipfile
 from copy import deepcopy
@@ -208,26 +219,77 @@ RUN_LEG_SCALE = 0.7
 # 裙摆随风飘动：clip → (幅度°, 整段循环次数, 采样关键帧数)
 SKIRT_WIND = {
     "walk": (4.5, 2, 16),
-    "run": (5.5, 2, 16),
+    "run": (6.5, 2, 16),
     "jump": (6.5, 2, 16),
     "fly": (6.5, 2, 16),
 }
+# 裙摆随步伐上下起伏（模型单位，峰峰值）：clip → (幅度, 每步一次的循环次数)
+SKIRT_BOB = {"run": (0.7, 2)}
+# 耳朵「偶然动一下」：平时不动，隔一阵抖一下（抖出去 0.25s、弹回 0.25s）。每只耳朵用两个互质的
+# 周期各排一次，两套排期叠加后间隔长短不一（几秒到二十来秒），看上去像随机的；整套排期要
+# 23×31s / 29×37s 才重复一遍。原模型走路 / 跑步时耳朵随步伐一路颠动、入睡时一路抖动，这里
+# 全部去掉：耳朵通道只留「静止角度 + 这一条时间函数」，其余时间一动不动。
+# 骨骼 → ((相位偏移秒, 周期秒), (相位偏移秒, 周期秒), 幅度°)
+EAR_TWITCH = {"L_ear": ((1.3, 23.0), (9.7, 31.0), 14.0), "R_ear": ((4.6, 29.0), (17.2, 37.0), -12.0)}
+EAR_TWITCH_SECONDS = 0.5
+EAR_TWITCH_SKIP = ("idle", "empty")
+# 熟睡后耳朵放松的角度（原模型 sleep_breath 的静止值）；躺下的过程从 0 缓动到这个角度。
+EAR_RELAX = {"L_ear": 14.0, "R_ear": -14.0}
+EAR_LYING_CLIPS = ("sleep_breath_loop",)
+EAR_SETTLE_CLIPS = ("sleep_intro_anim",)
 SKIRT_PANELS = tuple(f"裙摆随动_{index:02d}" for index in range(16))
-# 引擎实际旋转 = JSON 值取反（(-x, -y, -z)，等价于转置 / 逆旋转）。离线几何推算必须按
-# 这个约定算，否则裙摆外张方向、膝盖弯曲方向、手臂抬起方向全都会反。
-ENGINE_SIGN = (-1.0, -1.0, -1.0)
+# 引擎实际旋转（模型空间，Bedrock JSON 坐标）：各轴角度 = JSON 值乘 ENGINE_SIGN，再按
+# Rz·Ry·Rx 合成（先绕 X、再绕 Y、最后绕 Z，与 GeckoLib rotateMatrixAroundBone 的
+# Z→Y→X 依次相乘一致）。即 X、Z 取反，Y 不取反——不是「三轴全取反」：那只对单轴旋转
+# 碰巧成立，复合角会算错（2026-12-22 实测：睡姿裙摆按三轴取反反解，离线全平，游戏里
+# 4 片竖起、6 片埋进地面）。依据：YSM 内置 use_mainhand:eat 的前臂 [-110,0,0] 必须朝前
+# 上弯（X 取反）；默认模型左手静止 [-18]（Z）必须向外张（Z 取反）；内置 tac 枪械姿势的
+# 左手必须落在护木上、AllBody 的头部分旋 Molang 直接写 -ysm.head_yaw（Y 不取反）。
+# 离线几何推算必须按这个约定算，否则裙摆外张方向、膝盖弯曲方向、手臂抬起方向全都会反。
+ENGINE_SIGN = (-1.0, 1.0, -1.0)
 # 裙摆面板静止外张角（引擎有效角度）：让钟形裙更蓬松，配合风摆不再显得僵硬。
 SKIRT_FLARE_DEG = 10.0
 # 裙摆面板横向加宽比例：外张之后相邻面板在裙脚会漏缝，加宽一点让它们重新搭接。
 PANEL_WIDTH_SCALE = 1.12
 SLEEP_LYING_CLIPS = ("sleep_in", "sleep_breath", "idle_nap")
-# 熟睡（仰躺）时收腿：裙摆不缩放，靠弯膝盖把小腿收进钟形裙里（引擎有效角度）。
-# 98° 屈膝 + 脚背前伸时，整个呼吸循环里腿离裙摆外壳最近 1.7u（离线按引擎约定推算）。
-SLEEP_LEG_KNEE_DEG = 98.0
-SLEEP_LEG_FOOT_DEG = -30.0
-# 收腿时机：Root 完全下沉前 0.5s 开始、下沉后 SLEEP_LEG_RAMP_SECONDS 结束；
-# 身体基本躺平后再屈膝，过渡帧里脚不会从裙摆上沿冒出来。
-SLEEP_LEG_RAMP_SECONDS = 1.2
+# 睡觉姿态（bbmodel 原睡姿 = 仰躺、腿伸直，裙摆叠 0.5 倍缩放）：去掉缩放，腿平放贴地；
+# 裙摆 / 腰间垂布 / 头发 / 头纱 / 尾巴都按「躺好后在世界里该指向哪」给目标方向，
+# 用前向运动学反解每根骨骼的旋转（见 apply_sleep_drape）：前身裙摆盖在腿上，
+# 两侧裙摆斜铺到地面，后身摊在身下；头发从头侧散到地面，头纱向头顶后方扇形铺开，尾巴搭在裙摆上。
+SLEEP_DRAPE_SECONDS = 2.0        # 躺下过程中裙摆 / 头发 / 尾巴落到最终姿态的用时
+SLEEP_DRAPE_SAMPLES = 16         # 上述过渡在世界空间里插值，采样成多少帧关键帧
+SLEEP_DEBUG_NAMES = set()        # 调试：列在这里的骨骼会打印睡姿反解的中间量
+SLEEP_HIP_HEIGHT = 2.65          # 躺好后髋关节离地高度（模型单位）：后背、后脑勺、腰间裙褶都刚好贴地
+SLEEP_HIP_PIVOT_Y = 19.552       # 髋关节 / 上身 pivot 高度（bbmodel 原值，校验时与模型核对）
+SLEEP_BODY_X = -82.0             # UpperBody X（JSON）：-90 完全躺平；略抬肩让后背贴地
+SLEEP_HEAD = (-8.0, -7.0, 2.0)   # Head（JSON）：与上身旋转叠加后脸正好朝上，并略微偏向一边
+SLEEP_HEAD_LIFT = 1.1            # 头沿脸的朝向抬起（相当于脖子垫住后脑勺），后脑勺刚好贴地
+SLEEP_LEG_X = -81.0              # 大腿从髋部向膝盖微降，膝盖处大腿下面贴地
+SLEEP_KNEE_X = -9.0              # 小腿抬回水平（脚踝与膝盖同高）
+SLEEP_FOOT = (3.0, 12.0, 5.0)    # 脚背放松（左脚 y/z 取负）
+SLEEP_LEG_MID = (-80.0, -60.0, 0.0)   # 入睡途中抬腿的姿势：大腿 X / 膝盖 X / 脚背 X（JSON，膝盖朝上弯）
+SLEEP_LEG_TUCK = (-70.0, -85.0, 0.0)  # 身体刚开始下沉时先收腿（否则伸直的腿会把脚带进地里）
+SLEEP_FABRIC_CLEARANCE = 0.4     # 入睡途中裙摆 / 头发自然下垂，末端贴着地面滑过去而不穿进去
+SLEEP_FABRIC_LIFT = 3.0          # 途中末端额外抬起的高度，随过渡进行衰减到 0
+# 裙摆面板（00 前片 → 04 侧片 → 08 后片，09..15 镜像）：躺下后像折扇一样从腰部平摊开来——
+# 相邻面板的朝向从「指向脚」向身体侧面各转约 18°（裙脚处刚好搭接），全部摊平、逐片从上一片下面滑出来，
+# 末端最低点离地 rest 高（盖在腿上的几片略高于腿，两侧的直接铺到地面）。
+SLEEP_PANEL_LAYOUT = (
+    (0.0, 4.1, 1.0), (18.0, 4.0, 1.0), (36.0, 3.2, 1.0), (54.0, 1.6, 1.0),
+    (70.0, 0.5, 1.0), (85.0, 0.45, 1.0), (100.0, 0.6, 1.0), (112.0, 0.75, 1.0), (124.0, 0.9, 1.0),
+)
+# 腰间垂布（waist_fall_03/04 在正前，00 / 07 在两侧）：同样摊平盖在裙摆根部，yaw / 末端高度 / 摊平程度
+SLEEP_TIER_LAYOUT = ((8.0, 4.9, 1.0), (20.0, 4.8, 1.0), (36.0, 4.2, 1.0), (54.0, 3.0, 1.0))
+SLEEP_CHAIN_LAYOUT = (-15.0, 3.7)     # 裙侧垂链：从「指向脚」向 +X 偏的角度，最低点高度（搭在裙面上）
+SLEEP_LOCK_LAYOUT = (90.0, 105.0, 120.0, 135.0, 150.0)  # 发束 0→4：从「指向脚」向头顶后方转的角度
+SLEEP_SIDELOCK_YAW = 60.0             # 鬓发：同上
+SLEEP_HAIR_CLEARANCE = 0.5            # 头发 / 头纱 / 尾巴尖最低点离地高度
+SLEEP_MANTLE_LAYOUT = (105.0, 85.0, 60.0, 30.0)   # 头纱 00|08 → 03|05：从「指向头顶后方」向两侧转的角度（04 正后）
+# 尾巴各节的水平朝向 (x, z) 与最低点高度：从身下钻出、搭在右侧裙摆上往脚端延伸
+SLEEP_TAIL_LAYOUT = (
+    ((0.90, 0.31), 0.3), ((0.45, -0.89), 2.4), ((0.30, -0.95), 2.2),
+    ((0.25, -0.97), 2.0), ((0.30, -0.95), 1.8),
+)
 # 手臂静止姿态直接用 YSM 自带默认模型的配置：只绕 Z 轴外张 18°，不加任何额外偏移。
 # arm / tac 模板动作（持剑 / 持枪 / 进食等）都是按这个静止姿态设计的，原样套用即可；
 # 额外的前抬 / 外张都会让模板姿态整体歪掉（左手离开护木），所以手臂这边不做自定义。
@@ -859,7 +921,7 @@ def _rotation_matrix(rx, ry, rz):
 
 
 def _engine_matrix(x, y, z):
-    """JSON 旋转角 → 引擎实际旋转矩阵（按 ENGINE_SIGN 取反）。"""
+    """JSON 旋转角 → 引擎实际旋转矩阵（各轴按 ENGINE_SIGN 换算，Rz·Ry·Rx 合成）。"""
     return _rotation_matrix(*(ENGINE_SIGN[i] * float(v) for i, v in enumerate((x, y, z))))
 
 
@@ -900,21 +962,32 @@ def _world_point(bones_by_name, bone_name, local, anim):
     return point
 
 
-def _rotation_at(clip, bone, time):
-    frames = clip.get("bones", {}).get(bone, {}).get("rotation")
-    if not frames:
-        return [0.0, 0.0, 0.0]
-    parsed = sorted((float(key), entry["vector"]) for key, entry in frames.items())
+def _numeric(value):
+    """通道分量转数值；Molang 字符串（耳朵抖动等）离线一律按 0 处理。"""
+    return 0.0 if isinstance(value, str) else float(value)
+
+
+def _sample_frames(frames, time):
+    """采样通道（常量 list 或关键帧字典）在 time 的数值向量，关键帧之间线性插值。"""
+    if isinstance(frames, list):
+        return [_numeric(v) for v in frames]
+    parsed = sorted((float(key), [_numeric(v) for v in
+                                  (entry["vector"] if isinstance(entry, dict) else entry)])
+                    for key, entry in frames.items())
     if time <= parsed[0][0]:
-        return [float(v) for v in parsed[0][1]]
+        return list(parsed[0][1])
     if time >= parsed[-1][0]:
-        return [float(v) for v in parsed[-1][1]]
+        return list(parsed[-1][1])
     for (t0, v0), (t1, v1) in zip(parsed, parsed[1:]):
         if t0 <= time <= t1:
             ratio = 0.0 if t1 == t0 else (time - t0) / (t1 - t0)
-            return [float(v0[i]) + (float(v1[i]) - float(v0[i])) * ratio
-                    for i in range(3)]
-    return [float(v) for v in parsed[-1][1]]
+            return [v0[i] + (v1[i] - v0[i]) * ratio for i in range(3)]
+    return list(parsed[-1][1])
+
+
+def _rotation_at(clip, bone, time):
+    frames = clip.get("bones", {}).get(bone, {}).get("rotation")
+    return _sample_frames(frames, time) if frames else [0.0, 0.0, 0.0]
 
 
 def _skirt_triangles(bones_by_name, anim):
@@ -1015,22 +1088,7 @@ def move_hand_cubes_to_hands(geometry):
 
 
 def _sample_rotation(clip, bone, time):
-    frames = clip.get("bones", {}).get(bone, {}).get("rotation")
-    if not frames:
-        return [0.0, 0.0, 0.0]
-    parsed = sorted((float(key), entry["vector"] if isinstance(entry, dict)
-                     and "vector" in entry else entry)
-                    for key, entry in frames.items())
-    if time <= parsed[0][0]:
-        return [float(v) for v in parsed[0][1]]
-    if time >= parsed[-1][0]:
-        return [float(v) for v in parsed[-1][1]]
-    for (t0, v0), (t1, v1) in zip(parsed, parsed[1:]):
-        if t0 <= time <= t1:
-            ratio = 0.0 if t1 == t0 else (time - t0) / (t1 - t0)
-            return [float(v0[i]) + (float(v1[i]) - float(v0[i])) * ratio
-                    for i in range(3)]
-    return [float(v) for v in parsed[-1][1]]
+    return _rotation_at(clip, bone, time)
 
 
 def apply_run_legs(clips):
@@ -1069,6 +1127,18 @@ def apply_skirt_wind(clips):
                 vector = [fnum(base[i] + wind[i]) for i in range(3)]
                 frames[time_key(time)] = {"vector": vector, "easing": "catmullrom"}
             clip.setdefault("bones", {}).setdefault(bone, {})["rotation"] = frames
+        # 随步伐上下起伏：脚落地时裙子被带起一点再落回（只动高度，不影响裙摆净空）
+        if clip_name in SKIRT_BOB:
+            amplitude, cycles = SKIRT_BOB[clip_name]
+            channels = clip.setdefault("bones", {}).setdefault("skirt", {})
+            assert "position" not in channels, f"{clip_name} 的 skirt 已有位置通道"
+            channels["position"] = {
+                time_key(length * step / samples): {
+                    "vector": [0.0, fnum(amplitude * 0.5
+                                         * math.sin(2.0 * math.pi * cycles * step / samples + 1.2)), 0.0],
+                    "easing": "catmullrom",
+                } for step in range(samples + 1)
+            }
 
 
 def apply_skirt_flare(geometry):
@@ -1087,6 +1157,131 @@ def apply_skirt_flare(geometry):
                 grown = width * PANEL_WIDTH_SCALE - width
                 cube["origin"][0] = fnum(float(cube["origin"][0]) - grown / 2.0)
                 cube["size"][0] = fnum(width * PANEL_WIDTH_SCALE)
+
+
+def _ear_pulse(u, amplitude):
+    """u∈[0,0.5) 里的「抖出去再弹回」：Molang 的三角函数按度算，math.sin(720*u) 在这段里正好
+    一整圈，再乘 (1-2*u) 让后半圈（弹回）比前半圈（抖出去）小。"""
+    return f"{amplitude:g}*math.sin(720*{u})*(1-2*{u})"
+
+
+def _ear_twitch_term(offsets, amplitude):
+    """Molang：两套排期里任意一套进入前 EAR_TWITCH_SECONDS 秒就抖一次，其余时间为 0。"""
+    (offset, period), (offset2, period2) = offsets
+    u = f"math.mod(q.life_time+{offset:g},{period:g})"
+    u2 = f"math.mod(q.life_time+{offset2:g},{period2:g})"
+    window = f"{EAR_TWITCH_SECONDS:g}"
+    return f"(({u}<{window})?({_ear_pulse(u, amplitude)}):(({u2}<{window})?({_ear_pulse(u2, amplitude)}):(0)))"
+
+
+def apply_ear_twitch(clips):
+    """把每个主片段的耳朵通道换成「静止角度 + 偶尔抖一下的 Molang 时间函数」。
+
+    抖动只看 q.life_time，与片段长度 / 循环无关：走路、跑步、跳跃、睡觉、持枪时耳朵平时
+    不动，隔一阵抖一下。原片段给耳朵做的随步伐颠动、入睡抖动一律去掉（用户要求耳朵不要
+    一直动）；只有躺下过程保留一次从站立角度到放松角度的缓动。手部条件动画不动耳朵，
+    按骨骼覆盖时不会把这条通道冲掉。
+    """
+    for name, clip in clips.items():
+        if name in EAR_TWITCH_SKIP:
+            continue
+        for bone, (first, second, amplitude) in EAR_TWITCH.items():
+            channels = clip.setdefault("bones", {}).setdefault(bone, {})
+            frames = channels.get("rotation")
+            if name in EAR_SETTLE_CLIPS and isinstance(frames, dict):
+                items = sorted((float(key), float(_numeric(entry["vector"][2])))
+                               for key, entry in frames.items())
+                start, end = items[0][1], items[-1][1]
+                length = float(clip["animation_length"])
+                channels["rotation"] = {
+                    time_key(0.0): {"vector": [0.0, 0.0, fnum(start)], "easing": "catmullrom"},
+                    time_key(length / 2.0): {"vector": [0.0, 0.0, fnum((start + end) / 2.0)], "easing": "catmullrom"},
+                    time_key(length): {"vector": [0.0, 0.0, fnum(end)], "easing": "catmullrom"},
+                }
+                continue
+            base = EAR_RELAX[bone] if name in EAR_LYING_CLIPS else 0.0
+            # 常量向量里写 Molang：开头不能是一元加号（见 _molang_number）
+            channels["rotation"] = [0, 0, f"{_molang_number(base)}+({_ear_twitch_term((first, second), amplitude)});"]
+
+
+def _molang_number(value):
+    """写进 Molang 表达式开头的数字：Molang 不认一元加号，正数不能写成 +14（整条表达式会解析失败、
+    被当成常量，耳朵就一动不动——2026-12-22 游戏内 A/B 实测），负号是一元负号、可以。"""
+    return f"{value:g}"
+
+
+def validate_ear_twitch(clips):
+    """耳朵通道自检：除躺下过程外都是「常量 + Molang」的常量向量（没有随步伐 / 呼吸一路动的
+    关键帧）；表达式只用到标准函数 / 查询、括号配对、开头不是一元加号。再按同一公式在 Python 里
+    采样 20 分钟：平时为 0、只在排期窗口里抖，幅度落在设定值内；平均间隔够长、间隔长短不一
+    （耳朵是「偶然动一下」，不是一直动，也不是匀速滴答）。"""
+    allowed = re.compile(r"^(?:[\d.+\-*/()<>=?:,]|math\.mod|math\.sin|q\.life_time|;$)+$")
+    shape = re.compile(r"^-?\d+(?:\.\d+)?\+\(\(\(math\.mod\(q\.life_time\+[\d.]+,[\d.]+\)<[\d.]+\)\?.*\);$")
+    for name, clip in clips.items():
+        for bone in EAR_TWITCH:
+            frames = clip.get("bones", {}).get(bone, {}).get("rotation")
+            if name in EAR_TWITCH_SKIP:
+                assert frames is None, f"{name} 不该带耳朵通道"
+                continue
+            assert frames is not None, f"{name} 缺耳朵抖动通道"
+            if name in EAR_SETTLE_CLIPS:
+                assert isinstance(frames, dict) and len(frames) == 3, f"{name}/{bone} 躺下过程应是 3 个缓动关键帧"
+                values = [float(_numeric(entry["vector"][2])) for entry in frames.values()]
+                assert values[-1] == EAR_RELAX[bone], f"{name}/{bone} 躺下过程末尾应停在放松角度 {values}"
+                assert all(b >= a for a, b in zip(values, values[1:])) or all(b <= a for a, b in zip(values, values[1:])), \
+                    f"{name}/{bone} 躺下过程耳朵应单向缓动 {values}"
+                continue
+            assert isinstance(frames, list), \
+                f"{name}/{bone} 耳朵通道应是不带关键帧的常量向量（不要随步伐 / 呼吸一直动）"
+            assert frames[0] == 0 and frames[1] == 0, f"{name}/{bone} 耳朵只动 Z 分量"
+            expr = frames[2]
+            assert isinstance(expr, str) and "q.life_time" in expr, f"{name}/{bone} 耳朵通道不是 Molang"
+            assert allowed.match(expr), f"{name}/{bone} 耳朵表达式有意外字符: {expr}"
+            # 开头不能是一元加号（Molang 解析失败）；整体形状 = 常量 + (三元表达式);
+            assert not expr.lstrip().startswith("+"), f"{name}/{bone} 耳朵表达式开头是一元加号: {expr}"
+            assert shape.match(expr), f"{name}/{bone} 耳朵表达式形状不对: {expr}"
+            assert expr.count("(") == expr.count(")"), expr
+            expected_base = EAR_RELAX[bone] if name in EAR_LYING_CLIPS else 0.0
+            assert float(expr.split("+", 1)[0]) == expected_base, f"{name}/{bone} 耳朵静止角度应为 {expected_base}: {expr}"
+    step = 1.0 / 60.0
+    total = 1200.0
+    for bone, (first, second, amplitude) in EAR_TWITCH.items():
+        offsets = (first, second)
+        peak = rebound = 0.0
+        fires = 0
+        busy = 0
+        starts = []
+        was_busy = False
+        for tick in range(int(total / step)):
+            time = tick * step
+            windows = [math.fmod(time + offset, period) for offset, period in offsets]
+            active = next((u for u in windows if u < EAR_TWITCH_SECONDS), None)
+            if active is not None:
+                busy += 1
+                if not was_busy:
+                    fires += 1
+                    starts.append(time)
+                was_busy = True
+                value = amplitude * math.sin(math.radians(720.0 * active)) * (1.0 - 2.0 * active)
+                if abs(value) > abs(peak):
+                    peak = value
+                if value * peak < 0.0 and abs(value) > abs(rebound):
+                    rebound = value
+            else:
+                was_busy = False
+        assert 0.3 * abs(amplitude) <= abs(peak) <= abs(amplitude), f"{bone} 抖动幅度异常 {peak:.1f}"
+        assert abs(rebound) >= 0.05 * abs(amplitude), f"{bone} 没有弹回"
+        expected = sum(total / period for _, period in offsets)
+        assert abs(fires - expected) <= 3, f"{bone} 抖动次数 {fires} 与排期 {expected:.0f} 次不符"
+        duty = busy * step / total
+        gaps = [b - a for a, b in zip(starts, starts[1:])]
+        assert duty <= 0.08, f"{bone} 有 {duty:.0%} 的时间在动，不算「偶然动一下」"
+        assert total / fires >= 8.0, f"{bone} 平均 {total / fires:.1f}s 抖一次，太频繁"
+        assert max(gaps) >= 1.6 * min(gaps), f"{bone} 抖动间隔太规整 {min(gaps):.1f}~{max(gaps):.1f}s"
+        print(f"耳朵抖动 {bone}: 20 分钟 {fires} 次，平均 {total / fires:.1f}s 一次"
+              f"（间隔 {min(gaps):.1f}~{max(gaps):.1f}s，中位 {sorted(gaps)[len(gaps) // 2]:.1f}s），"
+              f"抖出 {peak:+.1f}° / 弹回 {rebound:+.1f}°，每次 {EAR_TWITCH_SECONDS:g}s，"
+              f"只有 {duty:.1%} 的时间在动")
 
 
 def apply_vanilla_arm_rest(geometry):
@@ -1125,72 +1320,634 @@ def hide_offhand_in_two_handed(doc, extra_names=()):
     return hidden
 
 
-def _bend_bone_x(clip, bone, degrees, ramp=None):
-    """给骨骼 rotation 通道的 X 分量叠加 degrees（已是 JSON 值）。
+def _add_channel_delta(clip, bone, channel, delta, ramp=None):
+    """给骨骼某通道（JSON 值）叠加 delta。
 
     ramp=None：所有关键帧常量叠加；ramp=(t_start, t_end)：从 t_start 的 0 线性渐变到
     t_end 的全量，之后保持全量，并保证这两个时刻有关键帧。
     """
     channels = clip.setdefault("bones", {}).setdefault(bone, {})
-    rotation = channels.get("rotation")
-    if rotation is None:
-        channels["rotation"] = [fnum(degrees), 0.0, 0.0]
+    frames = channels.get(channel)
+    if frames is None:
+        if ramp is None:
+            channels[channel] = [fnum(v) for v in delta]
+        else:
+            channels[channel] = {
+                time_key(ramp[0]): {"vector": [0.0, 0.0, 0.0], "easing": "catmullrom"},
+                time_key(ramp[1]): {"vector": [fnum(v) for v in delta], "easing": "catmullrom"},
+            }
         return
-    if isinstance(rotation, list):
-        rotation[0] = fnum(float(rotation[0]) + degrees)
+    if isinstance(frames, list):
+        assert ramp is None, f"{bone}.{channel} 是常量通道，不能做渐变"
+        channels[channel] = [fnum(_numeric(frames[i]) + delta[i]) for i in range(3)]
         return
-    assert isinstance(rotation, dict), f"{bone} rotation 通道格式异常"
-    if ramp is None:
-        for entry in rotation.values():
-            entry["vector"][0] = fnum(float(entry["vector"][0]) + degrees)
-        return
-    t_start, t_end = ramp
-    for time in (t_start, t_end):
-        if not any(abs(float(key) - time) < 1e-6 for key in rotation):
-            value = _sample_rotation({"bones": {bone: {"rotation": rotation}}}, bone, time)
-            easing = next(iter(rotation.values())).get("easing", "catmullrom")
-            rotation[time_key(time)] = {"vector": [fnum(v) for v in value], "easing": easing}
-    span = max(1e-6, t_end - t_start)
-    for key, entry in rotation.items():
-        time = float(key)
-        if time <= t_start:
-            continue
-        weight = min(1.0, (time - t_start) / span)
-        entry["vector"][0] = fnum(float(entry["vector"][0]) + degrees * weight)
+    easing = next(iter(frames.values())).get("easing", "catmullrom")
+    if ramp is not None:
+        for time in ramp:
+            if not any(abs(float(key) - time) < 1e-6 for key in frames):
+                frames[time_key(time)] = {"vector": [fnum(v) for v in _sample_frames(frames, time)],
+                                          "easing": easing}
+    span = 1.0 if ramp is None else max(1e-6, ramp[1] - ramp[0])
+    for key, entry in frames.items():
+        weight = 1.0 if ramp is None else min(1.0, max(0.0, (float(key) - ramp[0]) / span))
+        if weight > 0.0:
+            entry["vector"] = [fnum(_numeric(v) + delta[i] * weight)
+                               for i, v in enumerate(entry["vector"])]
 
 
-def apply_sleep_legs(animations):
-    """熟睡时不缩放裙摆，改为弯膝盖把小腿收回裙内。
+def _mat3_mul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
 
-    bbmodel 原睡姿是仰躺、双腿伸直，并给裙摆叠了 0.5 倍压扁；小腿会从裙摆开口伸出去。
-    这里去掉裙摆 / 裙侧垂链的缩放通道，在 Root 完全下沉前的一小段里给大腿 / 小腿叠加
-    前抬与屈膝（引擎有效角度取反写入 JSON），让脚留在裙里。
+
+def _mat3_transpose(a):
+    return [[a[j][i] for j in range(3)] for i in range(3)]
+
+
+def _mat3_vec(a, v):
+    return [sum(a[i][k] * v[k] for k in range(3)) for i in range(3)]
+
+
+def _normalize(v):
+    norm = math.sqrt(sum(c * c for c in v)) or 1.0
+    return [c / norm for c in v]
+
+
+def _cross(a, b):
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+
+def _mat3_axes(x, y, z):
+    """以 x / y / z 为列向量（骨骼自身 X / Y / Z 轴在世界里的指向）组成旋转矩阵。"""
+    return [[x[i], y[i], z[i]] for i in range(3)]
+
+
+def _rotation_between(a, b):
+    """把单位向量 a 转到单位向量 b 的最小旋转矩阵（Rodrigues 公式）。"""
+    v = _cross(a, b)
+    s = math.sqrt(sum(c * c for c in v))
+    c = sum(a[i] * b[i] for i in range(3))
+    if s < 1e-9:
+        if c > 0.0:
+            return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        # 方向正好相反：绕任意一根垂直轴转 180°
+        axis = _normalize(_cross(a, [1.0, 0.0, 0.0] if abs(a[0]) < 0.9 else [0.0, 1.0, 0.0]))
+        return [[2.0 * axis[i] * axis[j] - (1.0 if i == j else 0.0) for j in range(3)]
+                for i in range(3)]
+    vx = [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]]
+    vx2 = _mat3_mul(vx, vx)
+    k = (1.0 - c) / (s * s)
+    return [[(1.0 if i == j else 0.0) + vx[i][j] + k * vx2[i][j] for j in range(3)] for i in range(3)]
+
+
+def _axis_rotation(axis, degrees):
+    """绕单位轴 axis 旋转 degrees 度的矩阵（Rodrigues 公式）。"""
+    angle = math.radians(degrees)
+    cos_a, sin_a = math.cos(angle), math.sin(angle)
+    x, y, z = axis
+    vx = [[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]]
+    vx2 = _mat3_mul(vx, vx)
+    return [[(1.0 if i == j else 0.0) + sin_a * vx[i][j] + (1.0 - cos_a) * vx2[i][j]
+             for j in range(3)] for i in range(3)]
+
+
+def _euler_zyx(m):
+    """把 R = Rz·Ry·Rx 形式的旋转矩阵拆成 (rx, ry, rz)（度），返回两组等价解。"""
+    sin_b = max(-1.0, min(1.0, -m[2][0]))
+    b = math.asin(sin_b)
+    if abs(math.cos(b)) > 1e-6:
+        a = math.atan2(m[2][1], m[2][2])
+        c = math.atan2(m[1][0], m[0][0])
+    else:
+        a = 0.0
+        c = math.atan2(-m[0][1], m[0][2] if sin_b > 0.0 else -m[0][2])
+    first = [math.degrees(v) for v in (a, b, c)]
+    second = [math.degrees(v) for v in (a + math.pi, math.pi - b, c + math.pi)]
+    return first, second
+
+
+def _channel_value(frames, time):
+    value = _sample_frames(frames, time) if frames else [0.0, 0.0, 0.0]
+    return [float(v) for v in value]
+
+
+def _wrap_deg(value):
+    """角度折回 (-180, 180]。"""
+    return (value + 180.0) % 360.0 - 180.0
+
+
+def _rotation_part(matrix):
+    """取 4×4 矩阵的旋转部分（3×3，按列正交化，去掉父链可能带的缩放）。"""
+    x = _normalize([matrix[i][0] for i in range(3)])
+    z = _normalize([matrix[i][2] for i in range(3)])
+    return _mat3_axes(x, _cross(z, x), z)
+
+
+def _solve_orientation(bones_by_name, world, name, target, hint):
+    """反解让 name 的世界朝向等于 target（3×3）的动画旋转（JSON 度）。
+
+    world 是该时刻整副骨架的前向运动学结果（父链已定），只反解这一根骨骼；
+    两组等价欧拉解里取离 hint（上一帧的值）最近的，插值时不会绕远路。
     """
+    bone = bones_by_name[name]
+    parent = bone.get("parent")
+    parent_rot = _rotation_part(world[parent]) if parent else \
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    local_rot = _mat3_mul(_mat3_transpose(parent_rot), target)
+    rest = [float(v) for v in bone.get("rotation", (0.0, 0.0, 0.0))]
+    # 引擎角 = ENGINE_SIGN · (rest + anim)，所以 anim = ENGINE_SIGN · 欧拉角 - rest（Y 不取反）
+    options = [[ENGINE_SIGN[i] * euler[i] - rest[i] for i in range(3)] for euler in _euler_zyx(local_rot)]
+    # 两组解都落在 (-180, 180]，相邻两帧可能一帧 -168°、下一帧 +179°（同一个方向），引擎按分量
+    # 线性插值会让布片在两帧之间整圈甩过去；所以每个分量都取离上一帧最近的等价角（允许越过 ±180°），
+    # 再按折算后的距离挑两组解里更近的一组
+    def unwrap(vector):
+        return [value + 360.0 * round((hint[i] - value) / 360.0) for i, value in enumerate(vector)]
+
+    anim = min((unwrap(vector) for vector in options),
+               key=lambda v: sum((v[i] - hint[i]) ** 2 for i in range(3)))
+    # 自检：按引擎约定重建局部旋转，应与目标一致
+    rebuilt = _mat3_mul(parent_rot, _engine_matrix(*[rest[i] + anim[i] for i in range(3)]))
+    assert max(abs(rebuilt[i][j] - target[i][j]) for i in range(3) for j in range(3)) < 1e-3, \
+        f"{name} 世界朝向反解失败"
+    return anim
+
+
+def _posed_bone(bones_by_name, world, name, anim, position, scale):
+    """只重算一根骨骼：父矩阵取自 world，自己用给定的动画值。"""
+    bone = bones_by_name[name]
+    rest = [float(v) for v in bone.get("rotation", (0.0, 0.0, 0.0))]
+    local = _bone_matrix(bone, [rest[i] + anim[i] for i in range(3)], position, scale)
+    parent = bone.get("parent")
+    return _matrix_mul(world[parent], local) if parent else local
+
+
+def _strand_direction(bones_by_name, name):
+    """骨骼静止时自身的「伸出方向」（自身坐标）：有子骨骼就指向子骨骼枢轴，
+    否则取方块下半部分的中心 → 上半部分的中心。"""
+    bone = bones_by_name[name]
+    pivot = bone.get("pivot", (0.0, 0.0, 0.0))
+    kids = [child for child in bones_by_name.values() if child.get("parent") == name]
+    if kids:
+        vec = [kids[0]["pivot"][i] - pivot[i] for i in range(3)]
+        if math.sqrt(sum(c * c for c in vec)) > 1e-6:
+            return _normalize(vec)
+    dirs = []
+    for cube in bone.get("cubes", []):
+        corners = sorted(_cube_corners(cube), key=lambda p: p[1])
+        half = len(corners) // 2
+        low = [sum(p[i] for p in corners[:half]) / half for i in range(3)]
+        high = [sum(p[i] for p in corners[half:]) / (len(corners) - half) for i in range(3)]
+        dirs.append([low[i] - high[i] for i in range(3)])
+    assert dirs, f"{name} 没有可用来判断伸出方向的方块"
+    return _normalize([sum(d[i] for d in dirs) for i in range(3)])
+
+
+def apply_sleep_drape(geometry, animations):
+    """睡觉不缩放裙摆、腿平放：按 SLEEP_* 常量给出的世界方向，反解裙摆 / 头发 / 尾巴各骨骼的旋转。
+
+    bbmodel 原睡姿是仰躺、腿伸直，并给裙摆叠了 0.5 倍压扁。这里去掉缩放通道；
+    躺好的目标姿态见 SLEEP_* 常量：先定身体和腿，再用前向运动学依次给每根布片 / 发束
+    求「伸向目标方向、最低点贴到目标高度」的旋转。入库片段在 Root 开始下沉后的
+    SLEEP_DRAPE_SECONDS 里按世界空间插值落到目标，循环片段全程保持。
+    """
+    bones_by_name = {bone["name"]: bone for bone in geometry["minecraft:geometry"][0]["bones"]}
     for name in SLEEP_LYING_CLIPS:
         clip = animations.get(name)
         if not clip:
             continue
         for bone in ("skirt", "裙侧垂链"):
             clip.get("bones", {}).get(bone, {}).pop("scale", None)
-        if clip.get("loop"):
-            # 熟睡呼吸循环一进来就是躺好的姿势：全程保持屈膝，不做渐变
+        looping = bool(clip.get("loop"))
+        end = _animation_end_time(clip)
+        base_time = 0.0
+        if looping:
             ramp = None
         else:
             pos = clip.get("bones", {}).get("Root", {}).get("position")
-            sunk = [float(key) for key, entry in pos.items()
-                    if float(entry["vector"][1]) <= -14.0] if isinstance(pos, dict) else []
-            assert sunk, f"{name} 没有 Root 完全下沉的关键帧"
-            ramp = (min(sunk) - 0.5, min(sunk) + SLEEP_LEG_RAMP_SECONDS)
-        for side in ("Left", "Right"):
-            _bend_bone_x(clip, f"{side}LowerLeg", fnum(-SLEEP_LEG_KNEE_DEG), ramp)
-            _bend_bone_x(clip, f"{side}Foot", fnum(-SLEEP_LEG_FOOT_DEG), ramp)
-        if ramp is None:
-            for side in ("Left", "Right"):
-                vectors = [entry["vector"] for entry in clip["bones"][f"{side}LowerLeg"]["rotation"].values()] \
-                    if isinstance(clip["bones"][f"{side}LowerLeg"]["rotation"], dict) \
-                    else [clip["bones"][f"{side}LowerLeg"]["rotation"]]
-                assert all(float(v[0]) <= -SLEEP_LEG_KNEE_DEG + 15.0 for v in vectors), \
-                    f"{name} 熟睡循环必须全程屈膝 {SLEEP_LEG_KNEE_DEG}°"
+            assert isinstance(pos, dict), f"{name} 没有 Root 位置关键帧"
+            sinking = [float(key) for key, entry in pos.items() if float(entry["vector"][1]) <= -0.5]
+            assert sinking, f"{name} 没有 Root 下沉的关键帧"
+            ramp = (min(sinking), min(sinking) + SLEEP_DRAPE_SECONDS)
+            assert ramp[1] <= end - 0.3, f"{name} 太短，裙摆来不及落下"
+            base_time = end
+
+        def target(bone, channel, goal):
+            """goal 为 None 的分量保持原值，其余分量落到 goal。"""
+            frames = clip.get("bones", {}).get(bone, {}).get(channel)
+            base = _sample_frames(frames, base_time) if frames else [0.0, 0.0, 0.0]
+            return [0.0 if goal[i] is None else goal[i] - base[i] for i in range(3)]
+
+        def apply(bone, channel, delta):
+            _add_channel_delta(clip, bone, channel, delta, ramp)
+
+        # 身体：髋关节离地 SLEEP_HIP_HEIGHT，上身略抬肩，脸朝上并垫起后脑勺，腿平放贴地
+        apply("Root", "position", target("Root", "position",
+                                         (None, SLEEP_HIP_HEIGHT - SLEEP_HIP_PIVOT_Y, None)))
+        apply("UpperBody", "rotation", target("UpperBody", "rotation", (SLEEP_BODY_X, None, None)))
+        apply("Head", "rotation", target("Head", "rotation", SLEEP_HEAD))
+        apply("Head", "position", (0.0, 0.0, -SLEEP_HEAD_LIFT))
+        for side, sign in (("Left", -1.0), ("Right", 1.0)):
+            goals = {
+                f"{side}Leg": (SLEEP_LEG_X, None, None),
+                f"{side}LowerLeg": (SLEEP_KNEE_X, None, None),
+                f"{side}Foot": (SLEEP_FOOT[0], sign * SLEEP_FOOT[1], sign * SLEEP_FOOT[2]),
+            }
+            if looping:
+                for bone, goal in goals.items():
+                    apply(bone, "rotation", target(bone, "rotation", goal))
+            else:
+                # 作者的抬腿动作是给高一点的躺姿做的：腿会先荡过水平再回来，脚要蹭地。
+                # 换成「收腿屈膝 → 抬平 → 伸直」的路径，从身体开始下沉前的原值出发，到落定时刻放平。
+                t0, t1 = ramp
+                t_tuck, t_mid = t0 + 0.15 * (t1 - t0), t0 + 0.5 * (t1 - t0)
+                mids = {f"{side}Leg": SLEEP_LEG_MID[0], f"{side}LowerLeg": SLEEP_LEG_MID[1],
+                        f"{side}Foot": sign * SLEEP_LEG_MID[2]}
+                tucks = {f"{side}Leg": SLEEP_LEG_TUCK[0], f"{side}LowerLeg": SLEEP_LEG_TUCK[1],
+                         f"{side}Foot": sign * SLEEP_LEG_TUCK[2]}
+                for bone, goal in goals.items():
+                    frames = clip.get("bones", {}).get(bone, {}).get("rotation")
+                    start = _sample_frames(frames, t0 - 0.42) if frames else [0.0, 0.0, 0.0]
+                    final = _sample_frames(frames, end) if frames else [0.0, 0.0, 0.0]
+                    finish = [final[i] if goal[i] is None else goal[i] for i in range(3)]
+                    _override_path(clip, bone, "rotation",
+                                   [(t0 - 0.42, start), (t_tuck, [tucks[bone], start[1], start[2]]),
+                                    (t_mid, [mids[bone], start[1], start[2]]), (t1, finish)])
+
+        # 布片 / 发束：在世界空间里给方向和离地高度，反解旋转
+        snapshots = {}
+
+        def snapshot(time):
+            if time not in snapshots:
+                snapshots[time] = _posed_matrices(bones_by_name, clip, time)
+            return snapshots[time]
+
+        def drape(name, horizontal, rest_height, flat):
+            """让 name 伸向 horizontal（水平方向）、末端最低点离地 rest_height；
+            flat 见 SLEEP_PANEL_LAYOUT。循环片段全程保持，入库片段从 ramp[0] 的原朝向过渡到目标。"""
+            world = snapshot(base_time)
+            channels = clip.get("bones", {}).get(name, {})
+            position = _channel_value(channels.get("position"), base_time)
+            scale = _channel_value(channels.get("scale"), base_time) if "scale" in channels else [1.0, 1.0, 1.0]
+            now_rot = _rotation_part(world[name])
+            strand = _strand_direction(bones_by_name, name)
+            strand_now = _mat3_vec(now_rot, strand)
+            # 高度只看末端（沿伸出方向较远的一半顶点）：铰链那端本来就压在身下
+            pivot = bones_by_name[name].get("pivot", (0.0, 0.0, 0.0))
+            corners = [corner for cube in bones_by_name[name].get("cubes", []) for corner in _cube_corners(cube)]
+            reach = [sum((corner[i] - pivot[i]) * strand[i] for i in range(3)) for corner in corners]
+            assert reach, f"{name} 没有方块，无法安排睡姿"
+            cut = sorted(reach)[len(reach) // 2]
+            tip = [corner for corner, value in zip(corners, reach) if value >= cut]
+
+            def target_rot_for(frame, heading, elev, blend, roll_hint=None):
+                """伸向 heading（水平方向）、仰角 elev（度，正值 = 末端翘起）、摊平程度 blend 的目标朝向。
+
+                返回 (旋转矩阵, 摊平滚转角)。以 frame 里这根骨骼当下的朝向为基准做最小旋转（保持它自身的
+                扭转），基准取「当前」而不是「躺好后的」，目标方向再怎么变也不会出现翻转。
+                摊平有两种（一面朝上 / 朝下），没给 roll_hint 时取滚转不超过 90° 的那种，
+                给了就取离上一帧最近的那种，保证过渡途中不会突然翻半圈。
+                """
+                rot_now = _rotation_part(frame[name])
+                here = _mat3_vec(rot_now, strand)
+                cos_e, sin_e = math.cos(math.radians(elev)), math.sin(math.radians(elev))
+                direction = _normalize([heading[0] * cos_e, sin_e, heading[2] * cos_e])
+                natural = _mat3_mul(_rotation_between(here, direction), rot_now)
+                if blend <= 0.0:
+                    return natural, None
+                # 摊平：绕伸出方向滚转，让宽度方向（自身 X 轴）转成水平
+                width_natural = [natural[i][0] for i in range(3)]
+                width_flat = _normalize(_cross([0.0, 1.0, 0.0], direction))
+                width_perp = [width_natural[i] - sum(width_natural[k] * direction[k] for k in range(3))
+                              * direction[i] for i in range(3)]
+                if math.sqrt(sum(c * c for c in width_perp)) < 1e-6:
+                    return natural, None
+                base = math.degrees(math.atan2(
+                    sum(_cross(width_perp, width_flat)[i] * direction[i] for i in range(3)),
+                    sum(width_perp[i] * width_flat[i] for i in range(3))))
+                options = (base, base + 180.0 if base <= 0.0 else base - 180.0)
+                if roll_hint is None:
+                    angle = min(options, key=abs)
+                else:
+                    def unwrap(value):
+                        while value - roll_hint > 180.0:
+                            value -= 360.0
+                        while value - roll_hint < -180.0:
+                            value += 360.0
+                        return value
+                    angle = min((unwrap(option) for option in options),
+                                key=lambda value: abs(value - roll_hint))
+                return _mat3_mul(_axis_rotation(direction, angle * blend), natural), angle
+
+            hint = _channel_value(channels.get("rotation"), base_time)
+
+            def lowest(anim, frame=world):
+                matrix = _posed_bone(bones_by_name, frame, name, anim, position, scale)
+                return min(sum(matrix[1][k] * corner[k] for k in range(3)) + matrix[1][3] for corner in tip)
+
+            def solve(elev, reference):
+                target = target_rot_for(world, horizontal, elev, flat)[0]
+                return _solve_orientation(bones_by_name, world, name, target, reference)
+
+            # 二分仰角让末端最低点正好离地 rest_height；落定后摊平的布片最多翘 12°，其余最多 45°
+            cap = 12.0 if flat >= 1.0 else 45.0
+            if lowest(solve(cap, hint)) < rest_height:
+                low, high = cap, cap
+            else:
+                low, high = -80.0, cap
+                for _ in range(20):
+                    mid = 0.5 * (low + high)
+                    if lowest(solve(mid, hint)) < rest_height:
+                        low = mid
+                    else:
+                        high = mid
+            final_elev = 0.5 * (low + high)
+            final = solve(final_elev, hint)
+            if name in SLEEP_DEBUG_NAMES:
+                posed = _posed_bone(bones_by_name, world, name, final, position, scale)
+                after = _mat3_vec(_rotation_part(posed), strand)
+                print(f"[sleep] {name} 伸出方向 原 {[round(c, 3) for c in strand_now]} → "
+                      f"{[round(c, 3) for c in after]}  仰角 {final_elev:.1f}  "
+                      f"末端最低点 {lowest(final):.2f}（目标 {rest_height}）")
+            if looping:
+                # 循环片段：所有关键帧叠同一个常量偏移；偏移折回 (-180, 180]，JSON 里不出现整圈
+                _add_channel_delta(clip, name, "rotation",
+                                   [fnum(_wrap_deg(final[i] - hint[i])) for i in range(3)])
+                if name.startswith("tail_"):
+                    snapshots.clear()      # 后一节接着前一节，缓存里的父链已经变了
+                return
+            # 入睡：水平朝向 / 仰角 / 摊平程度从 ramp[0] 时的原样平滑过渡到目标，按时间采样反解成关键帧；
+            # 途中布片自然下垂，但末端不穿过地面（离地 SLEEP_FABRIC_CLEARANCE 以上）
+            t0, t1 = ramp
+            start_dir = _mat3_vec(_rotation_part(snapshot(t0)[name]), strand)
+            start_yaw = math.atan2(start_dir[0], -start_dir[2])
+            final_yaw = math.atan2(horizontal[0], -horizontal[2])
+            start_elev = math.degrees(math.asin(max(-1.0, min(1.0, start_dir[1]))))
+            if final_yaw - start_yaw > math.pi:
+                start_yaw += 2.0 * math.pi
+            elif start_yaw - final_yaw > math.pi:
+                final_yaw += 2.0 * math.pi
+            # 过渡：t0 → t1 按世界空间插值；之后到片段结束身体还会微微落定，布片要留在地上跟着反解几帧
+            path = []
+            roll_hint = None
+            t0, t1 = ramp
+            settle_step = 0.125
+            settle_count = max(0, int((end - t1) / settle_step + 0.5))
+            times = [t0 + (t1 - t0) * step / SLEEP_DRAPE_SAMPLES for step in range(SLEEP_DRAPE_SAMPLES + 1)]
+            times += [t1 + (end - t1) * step / settle_count for step in range(1, settle_count)] if settle_count \
+                else []
+            for time in times:
+                s = min(1.0, max(0.0, (time - t0) / (t1 - t0)))
+                smooth = s * s * (3.0 - 2.0 * s)
+                at = snapshot(time)
+                yaw = start_yaw + (final_yaw - start_yaw) * smooth
+                heading = (math.sin(yaw), 0.0, -math.cos(yaw))
+                elev = start_elev + (final_elev - start_elev) * smooth
+                blend = flat * smooth
+
+                def lowest_at(value, frame=at, head=heading, mix=blend, hint_roll=roll_hint):
+                    target = target_rot_for(frame, head, value, mix, hint_roll)[0]
+                    return lowest(_solve_orientation(bones_by_name, frame, name, target, hint), frame)
+
+                # 离地目标 = 贴地余量 + 一段随过渡衰减的抬升量（身体下沉快时两帧之间也不会穿地），
+                # 再受「竖起来也够得到的高度」限制，够不着就只保持插值
+                clear = min(SLEEP_FABRIC_CLEARANCE + SLEEP_FABRIC_LIFT * (1.0 - smooth),
+                            lowest_at(89.0) - 0.05)
+                if lowest_at(-89.0) < clear:
+                    # 保持水平朝向，只抬仰角，直到末端离地
+                    low_e, high_e = -89.0, 89.0
+                    for _ in range(12):
+                        mid = 0.5 * (low_e + high_e)
+                        if lowest_at(mid) < clear:
+                            low_e = mid
+                        else:
+                            high_e = mid
+                    elev = max(elev, 0.5 * (low_e + high_e))
+                target, roll_hint = target_rot_for(at, heading, elev, blend, roll_hint)
+                reference = path[-1][1] if path else _channel_value(
+                    clip.get("bones", {}).get(name, {}).get("rotation"), time)
+                key = _solve_orientation(bones_by_name, at, name, target, reference)
+                path.append((time, key))
+                if name in SLEEP_DEBUG_NAMES:
+                    here = _mat3_vec(_rotation_part(at[name]), strand)
+                    print(f"[sleep]   {name} t={time:.3f} 朝向 {math.degrees(yaw):7.1f} 仰角插值 "
+                          f"{start_elev + (final_elev - start_elev) * smooth:6.1f} → {elev:6.1f} "
+                          f"摊平 {blend:.2f} 滚转 {roll_hint} 当前伸出 {[round(c, 2) for c in here]} → "
+                          f"{[round(c, 1) for c in key]}")
+            # 落定帧沿用最后一帧的摊平方向，避免最后再翻半圈
+            final = path[-1][1] if abs(end - times[-1]) < 1e-6 else _solve_orientation(
+                bones_by_name, world, name,
+                target_rot_for(world, horizontal, final_elev, flat, roll_hint)[0], path[-1][1])
+            path.append((end, final))
+            _override_path(clip, name, "rotation", path, easing="linear")
+            if name.startswith("tail_"):
+                snapshots.clear()      # 后一节接着前一节，缓存里的父链已经变了
+
+        for index, name in enumerate(SKIRT_PANELS):
+            yaw, rest_height, flat = SLEEP_PANEL_LAYOUT[min(index, len(SKIRT_PANELS) - 1 - index)]
+            side = -1.0 if index <= 8 else 1.0            # 后片（08）归到 -X 侧
+            drape(name, (side * math.sin(math.radians(yaw)), 0.0, -math.cos(math.radians(yaw))),
+                  rest_height, flat)
+        for index in range(8):
+            yaw, rest_height, flat = SLEEP_TIER_LAYOUT[min(index, 7 - index)]
+            side = 1.0 if index <= 3 else -1.0            # waist_fall_00..03 在 +X 侧
+            drape(f"waist_fall_{index:02d}",
+                  (side * math.sin(math.radians(yaw)), 0.0, -math.cos(math.radians(yaw))), rest_height, flat)
+        yaw, rest_height = SLEEP_CHAIN_LAYOUT
+        drape("裙侧垂链", (math.sin(math.radians(yaw)), 0.0, -math.cos(math.radians(yaw))), rest_height, 0.0)
+        # 头发从头侧散到地面（略向头顶后方），鬓发同理；头纱向头顶后方扇形铺开
+        for index, yaw in enumerate(SLEEP_LOCK_LAYOUT):
+            for prefix, side in (("L", 1.0), ("R", -1.0)):
+                drape(f"{prefix}_lock_{index}",
+                      (side * math.sin(math.radians(yaw)), 0.0, -math.cos(math.radians(yaw))),
+                      SLEEP_HAIR_CLEARANCE, 0.0)
+        yaw = math.radians(SLEEP_SIDELOCK_YAW)
+        drape("left_sidelock", (math.sin(yaw), 0.0, -math.cos(yaw)), SLEEP_HAIR_CLEARANCE, 0.0)
+        drape("right_sidelock", (-math.sin(yaw), 0.0, -math.cos(yaw)), SLEEP_HAIR_CLEARANCE, 0.0)
+        for index in range(9):
+            offset = abs(index - 4)
+            yaw = 0.0 if offset == 0 else SLEEP_MANTLE_LAYOUT[offset - 1]
+            side = 0.0 if offset == 0 else (1.0 if index < 4 else -1.0)
+            drape(f"mantle_{index:02d}",
+                  (side * math.sin(math.radians(yaw)), 0.0, math.cos(math.radians(yaw))),
+                  SLEEP_HAIR_CLEARANCE, 0.0)
+        # 尾巴从身下钻出，搭在 +X 侧的裙摆上往脚端延伸（逐节反解，后一节接着前一节）
+        for index, ((dx, dz), rest_height) in enumerate(SLEEP_TAIL_LAYOUT):
+            norm = math.hypot(dx, dz)
+            drape(f"tail_{index:02d}", (dx / norm, 0.0, dz / norm), rest_height, 0.0)
+
+
+def _override_path(clip, bone, channel, path, easing="catmullrom"):
+    """把骨骼通道从 path[0] 时刻起的走向换成给定路径（之前的原关键帧保留）。"""
+    channels = clip.setdefault("bones", {}).setdefault(bone, {})
+    frames = channels.get(channel)
+    if frames is None or isinstance(frames, list):
+        frames = channels[channel] = {}
+    t0 = path[0][0]
+    for key in [key for key in frames if float(key) > t0 + 1e-6]:
+        del frames[key]
+    for time, vector in path:
+        frames[time_key(time)] = {"vector": [fnum(v) for v in vector], "easing": easing}
+
+
+def _matrix_mul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
+
+
+def _bone_matrix(bone, rotation, position, scale):
+    """骨骼局部矩阵（模型空间）：沿父骨骼坐标平移 position，再绕 pivot 旋转 + 缩放。"""
+    r = _engine_matrix(*rotation)
+    pivot = bone.get("pivot", (0.0, 0.0, 0.0))
+    return [[r[i][j] * scale[j] for j in range(3)] +
+            [pivot[i] + position[i] - sum(r[i][j] * scale[j] * pivot[j] for j in range(3))]
+            for i in range(3)] + [[0.0, 0.0, 0.0, 1.0]]
+
+
+def _posed_matrices(bones_by_name, clip, time):
+    """按引擎约定做前向运动学，返回每根骨骼的模型空间矩阵（支持 rotation / position / scale）。"""
+    world = {}
+
+    def compute(name):
+        if name in world:
+            return world[name]
+        bone = bones_by_name[name]
+        channels = clip.get("bones", {}).get(name, {})
+        rest = bone.get("rotation", (0.0, 0.0, 0.0))
+        rot = _sample_frames(channels["rotation"], time) if "rotation" in channels else [0.0, 0.0, 0.0]
+        pos = _sample_frames(channels["position"], time) if "position" in channels else [0.0, 0.0, 0.0]
+        scale = _sample_frames(channels["scale"], time) if "scale" in channels else [1.0, 1.0, 1.0]
+        local = _bone_matrix(bone, [float(rest[i]) + rot[i] for i in range(3)], pos, scale)
+        parent = bone.get("parent")
+        world[name] = _matrix_mul(compute(parent), local) if parent else local
+        return world[name]
+
+    for name in bones_by_name:
+        compute(name)
+    return world
+
+
+def _posed_vertices(bones_by_name, world, names):
+    vertices = []
+    for name in names:
+        m = world[name]
+        for cube in bones_by_name[name].get("cubes", []):
+            for corner in _cube_corners(cube):
+                vertices.append([m[i][0] * corner[0] + m[i][1] * corner[1]
+                                 + m[i][2] * corner[2] + m[i][3] for i in range(3)])
+    return vertices
+
+
+def validate_sleep_pose(geometry, clips, samples=8):
+    """躺好后的姿态核对（离线前向运动学，地面 y=0）：腿平放贴地不陷地、裙摆盖在腿上并落到地面附近、
+    后脑勺 / 头发 / 尾巴不埋进地里；入睡全过程脚和头不蹭地。"""
+    bones_by_name = {bone["name"]: bone for bone in geometry["minecraft:geometry"][0]["bones"]}
+    assert abs(bones_by_name["LeftLeg"]["pivot"][1] - SLEEP_HIP_PIVOT_Y) < 1e-3, "髋关节高度变了，睡姿常量要同步"
+    groups = (("legs", LEG_BONES), ("top", [SKIRT_PANELS[index] for index in (0, 1, 2, 14, 15)]),
+              ("skirt", [name for name in bones_by_name
+                         if name != "skirt" and name.startswith(SKIRT_BONE_PREFIXES)]),
+              ("head", ["Head"]),
+              ("hair", [name for name in bones_by_name if "_lock" in name or name.startswith("mantle_")]),
+              ("tail", [name for name in bones_by_name if name.startswith("tail_")]))
+
+    def bounds(clip, start, end, count):
+        result = {}
+        for step in range(count + 1):
+            world = _posed_matrices(bones_by_name, clip, start + (end - start) * step / count)
+            for group, names in groups:
+                ys = [v[1] for v in _posed_vertices(bones_by_name, world, names)]
+                lo, hi = result.get(group, (float("inf"), -float("inf")))
+                result[group] = (min(lo, min(ys)), max(hi, max(ys)))
+        return result
+
+    for clip_name in SLEEP_LYING_CLIPS:
+        assert clip_name in clips, f"缺少 {clip_name} 动画"
+        clip = clips[clip_name]
+        end = _animation_end_time(clip)
+        settled = bounds(clip, 0.0 if clip.get("loop") else end - 0.8, end, samples)
+        for key, (lo, hi) in settled.items():
+            print(f"  {clip_name} {key:6s} y {lo:6.2f}..{hi:6.2f}")
+        if not clip.get("loop"):
+            whole = bounds(clip, 0.0, end, 6 * samples)
+            print(f"  {clip_name} 入睡全过程 腿最低 {whole['legs'][0]:.2f}  头最低 {whole['head'][0]:.2f}  "
+                  f"裙摆最低 {whole['skirt'][0]:.2f}")
+            assert whole["legs"][0] >= -0.3, f"{clip_name} 躺下过程中脚蹭地 {whole['legs'][0]:.2f}u"
+            assert whole["head"][0] >= -1.0, f"{clip_name} 躺下过程中头埋地 {whole['head'][0]:.2f}u"
+            assert whole["skirt"][0] >= -1.0, f"{clip_name} 躺下过程中裙摆穿地 {whole['skirt'][0]:.2f}u"
+        # 相邻关键帧的同一分量不能跨过 ±180°：引擎按分量线性插值，-168° → +179° 会让布片整圈甩过去
+        for bone, channels in clip.get("bones", {}).items():
+            frames = channels.get("rotation")
+            if not isinstance(frames, dict):
+                continue
+            vectors = []
+            for key in sorted(frames, key=float):
+                item = frames[key]
+                raw = item.get("post", item.get("vector")) if isinstance(item, dict) else item
+                if not isinstance(raw, list) or len(raw) != 3 or any(isinstance(v, str) for v in raw):
+                    vectors.append(None)
+                    continue
+                vectors.append([float(v) for v in raw])
+            for prev, cur in zip(vectors, vectors[1:]):
+                if prev is None or cur is None:
+                    continue
+                jump = max(abs(cur[i] - prev[i]) for i in range(3))
+                assert jump < 180.0, f"{clip_name} {bone} 旋转关键帧跨过 ±180°（跳变 {jump:.1f}°），插值会整圈甩过去"
+        assert settled["legs"][0] >= -0.15, f"{clip_name} 腿陷进地里 {settled['legs'][0]:.2f}u"
+        assert settled["legs"][1] <= SLEEP_HIP_HEIGHT + 2.4, f"{clip_name} 腿没有平放"
+        assert settled["skirt"][1] <= SLEEP_HIP_HEIGHT + 5.2, \
+            f"{clip_name} 裙摆还立着（最高 {settled['skirt'][1]:.2f}u）"
+        assert settled["skirt"][0] >= -0.5, f"{clip_name} 裙摆埋地 {settled['skirt'][0]:.2f}u"
+        assert settled["head"][0] >= -0.3, f"{clip_name} 后脑勺埋进地里 {settled['head'][0]:.2f}u"
+        assert settled["hair"][0] >= -0.2, f"{clip_name} 头发埋进地里 {settled['hair'][0]:.2f}u"
+        assert settled["tail"][0] >= -1.0, f"{clip_name} 尾巴埋进地里 {settled['tail'][0]:.2f}u"
+        # 大腿 / 小腿朝上的顶点，只要在裙摆范围内，就必须有盖腿的裙摆面板压在上面（不露腿、不戳穿）
+        covered = 0
+        world = _posed_matrices(bones_by_name, clip, end - 0.01)
+        slabs = [(f"{name}#{index}", _panel_slab(bones_by_name, world, name, cube))
+                 for name in groups[1][1]
+                 for index, cube in enumerate(bones_by_name[name].get("cubes", []))]
+        for leg in ("LeftLeg", "RightLeg", "LeftLowerLeg", "RightLowerLeg"):
+            matrix = world[leg]
+            for cube in bones_by_name[leg].get("cubes", []):
+                for corner in _cube_corners(cube):
+                    point = [sum(matrix[i][k] * corner[k] for k in range(3)) + matrix[i][3] for i in range(3)]
+                    if point[1] < SLEEP_HIP_HEIGHT - 0.6 or not -16.5 < point[2] < -1.5:
+                        continue      # 髋部那端在腰身下面，脚踝露在裙摆外，都不归裙摆面板管
+                    above = [(name, _slab_height(slab, point)) for name, slab in slabs
+                             if _slab_covers(slab, point)]
+                    assert above, f"{clip_name} {leg} 的腿露在裙摆外面（{[round(c, 1) for c in point]}）"
+                    name, lowest = min(above, key=lambda item: item[1])
+                    assert point[1] <= lowest - 0.2, \
+                        f"{clip_name} {leg} 戳穿 {name}（腿顶 {point[1]:.2f}u，裙面 {lowest:.2f}u，" \
+                        f"位置 {[round(c, 1) for c in point]}）"
+                    covered += 1
+        assert covered >= 8, f"{clip_name} 裙摆没有盖在腿上"
+    print("睡姿核对通过：腿平放贴地、裙摆盖在腿上并落到地面、头 / 头发 / 尾巴不埋地")
+
+
+def _panel_slab(bones_by_name, world, name, cube):
+    """布片的一节方块在当前姿态下的「板」：中心、法线、两条边方向与半长，用来判断某点是否在它的正下方。"""
+    matrix = world[name]
+    corners = [[sum(matrix[i][k] * corner[k] for k in range(3)) + matrix[i][3] for i in range(3)]
+               for corner in _cube_corners(cube)]
+    edges = [_normalize([corners[index][i] - corners[0][i] for i in range(3)]) for index in (1, 2, 4)]
+    lengths = [math.sqrt(sum((corners[index][i] - corners[0][i]) ** 2 for i in range(3))) for index in (1, 2, 4)]
+    center = [sum(c[i] for c in corners) / len(corners) for i in range(3)]
+    thin = lengths.index(min(lengths))
+    wide = [index for index in range(3) if index != thin]
+    return {"center": center, "normal": edges[thin], "u": edges[wide[0]], "hu": lengths[wide[0]] / 2.0,
+            "v": edges[wide[1]], "hv": lengths[wide[1]] / 2.0}
+
+
+def _slab_covers(slab, point):
+    delta = [point[i] - slab["center"][i] for i in range(3)]
+    return (abs(sum(delta[i] * slab["u"][i] for i in range(3))) <= slab["hu"]
+            and abs(sum(delta[i] * slab["v"][i] for i in range(3))) <= slab["hv"])
+
+
+def _slab_height(slab, point):
+    """板面在 point 正上方处的高度。"""
+    normal = slab["normal"]
+    assert abs(normal[1]) > 1e-3, "布片竖起来了，无法判断遮挡"
+    delta = [point[i] - slab["center"][i] for i in range(3)]
+    return slab["center"][1] - (delta[0] * normal[0] + delta[2] * normal[2]) / normal[1]
 
 
 def validate_keyframes(clips):
@@ -1511,8 +2268,8 @@ def main():
             assert name in AUTHORED_OVERRIDES, f"手写动作与 bbmodel 动画重名: {name}"
         built[name] = authored[name]
     _remap_animation_bones(built)
-    # 熟睡收腿（裙摆不缩放）。
-    apply_sleep_legs(built)
+    # 睡觉不缩放裙摆、腿平放：裙摆 / 头发 / 尾巴按世界方向反解落下（入库片段渐变、循环片段保持）。
+    apply_sleep_drape(geometry, built)
     # 待机状态留给控制器播放「戴眼罩入睡 → 熟睡呼吸」，主状态动画 idle 置空；
     # 其余 walk/run/jump/fly 仍由 YSM 自动主状态播放。
     main_clips = {
@@ -1545,6 +2302,8 @@ def main():
         main_clips[name].setdefault("bones", {})[OFFHAND_ANCHOR_BONE] = {"scale": [0.0, 0.0, 0.0]}
     apply_run_legs(main_clips)
     apply_skirt_wind(main_clips)
+    # 耳朵时不时抖一下：所有主片段都带（idle / empty 是空片段，由控制器播放睡觉动作）
+    apply_ear_twitch(main_clips)
     extra_clips = {
         name: deepcopy(built[name])
         for name in WHEEL_ANIMATIONS
@@ -1563,6 +2322,8 @@ def main():
 
     cubes = validate(geometry, built, stats)
     validate_skirt_clearance(geometry, main_clips)
+    validate_sleep_pose(geometry, built)
+    validate_ear_twitch(main_clips)
     assert cubes == stats["cubes"] + stats["mesh_cubes"], "方块统计不一致"
     arm_geometry = build_arm_geometry(geometry)
     bone_names = {bone["name"] for bone in geometry["minecraft:geometry"][0]["bones"]}
