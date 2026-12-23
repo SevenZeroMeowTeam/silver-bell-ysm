@@ -1,10 +1,10 @@
 {
-  "properties.extra_animation.extra0": "water",
-  "properties.extra_animation.extra1": "sleep_in",
-  "properties.extra_animation.extra2": "sleep_breath",
-  "properties.extra_animation.extra3": "idle_snack",
-  "properties.extra_animation.extra4": "idle_nap",
-  "properties.extra_animation.extra5": "idle_book",
-  "properties.extra_animation.extra6": "idle_whale",
-  "properties.extra_animation.extra7": "dance"
+  "properties.extra_animation.extra0": "Watering Can",
+  "properties.extra_animation.extra1": "Eye Mask · Fall Asleep",
+  "properties.extra_animation.extra2": "Asleep · Breathing",
+  "properties.extra_animation.extra3": "Idle · Tail Snack",
+  "properties.extra_animation.extra4": "Idle · Tail Eye-Mask Nap",
+  "properties.extra_animation.extra5": "Idle · Reading",
+  "properties.extra_animation.extra6": "Idle · Little Blue Whale",
+  "properties.extra_animation.extra7": "Dance · DeepSeek Duet"
 }

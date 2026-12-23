@@ -32,7 +32,9 @@ YSM 一个皮肤只认一张贴图，所以两张 256² 并成 1024×512 图集�
     sleep_breath_loop，以及末日铃兰枪械的 az_gun_hold / az_gun_run（复制自 YSM 内置
     tac:hold:rifle / tac:run:rifle）；idle 只是留给清单预览名的空片段；
   * extra.animation.json：只通过 YSM 轮盘选择的 8 段动作（浇水、睡眠、零食、
-    小憩、看书、鲸鱼、舞蹈等）；
+    小憩、看书、鲸鱼、舞蹈等），按 YSM 的轮盘规则命名为 extra0..extra7（轮盘只认
+    这个名字，认不到就会去播 YSM 内置默认包的原版动作）；轮盘播放期间待机睡觉与
+    持枪姿势都不插手，画师的原动画播完为止（实现见 AWAKE_BONE / BRIDGE_EXPR 处的说明）；
   * arm.animation.json：YSM 内置默认模型（CC0）的手持条件动作（hold / use /
     swing 主手与副手，含各物品分类与 $命名空间:物品 精确匹配），第一人称手臂与
     第三人称主模型共用；只依赖 YSM 标准骨骼名，原样放入包内；
@@ -321,20 +323,61 @@ GUN_HOLD_COND = (
     " || q.is_item_name_any('mainhand', 'tacz:modern_kinetic_gun')"
     " || (" + AZ_GUN_COND + ")"
 )
+# 轮盘（extra）动画播放期间不套用任何系统动作（待机睡觉 / 持枪姿势），让画师的原动画完整播放。
+# YSM 2.6.5 实测：控制器条件里的 ctrl.playing_extra_animation 恒为 false，拦不住；动画里（骨骼表达式）
+# 却读得到。动画里的 Molang 不能直接给控制器传值，但骨骼表达式支持复合表达式的副作用：控制器各状态
+# 动画都挂上一根没有任何动画用到的骨骼（裙褶_00），rotation = [0, 0, 桥接表达式] —— 旋转恒为 0，
+# 每帧却把动画上下文的播放状态写进变量供控制器条件读取：
+#   v.awake = ctrl.idle                                  动画上下文的空闲标志（真正空闲才允许入睡）
+#   v.wheel = (ctrl.playing_extra_animation ? 1 : 0)     轮盘播放期间为 1：入睡条件不成立、已睡着的醒来、
+#                                                       持枪姿势让位；播完归 0，空闲时照常重新入睡
+# （之前以为轮盘动画约 1.5s 就被「打断」，其实是包里的轮盘动画没按 extraN 命名，轮盘播的是 YSM 内置
+#   默认模型的同名原版动作——extra4 是 1.5s 的摇头。见 WHEEL_CLIP_NAMES 处的说明。）
+AWAKE_BONE = "裙褶_00"
+BRIDGE_EXPR = (
+    "v.awake = ctrl.idle; "
+    "v.wheel = (ctrl.playing_extra_animation ? 1 : 0); "
+    "return 0;"
+)
+BRIDGE_ROTATION = [0, 0, BRIDGE_EXPR]
+# 挂桥接骨骼的片段 = 控制器的全部状态动画
+BRIDGE_CLIPS = ("empty", "sleep_intro_anim", "sleep_breath_loop",
+                "az_gun_run", "az_gun_hold", *SWING_ACTIONS)
 # 待机睡觉：仅真正站立空闲且没在挥动/轮盘/持枪时触发
 SLEEP_IDLE_COND = (
-    "ctrl.idle && !ysm.swinging && !ctrl.playing_extra_animation && !(" + GUN_HOLD_COND + ")"
+    "!v.wheel && v.awake && ctrl.idle && !ysm.swinging && !ctrl.playing_extra_animation"
+    " && !(" + GUN_HOLD_COND + ")"
 )
 SLEEP_WAKE_COND = (
-    "!ctrl.idle || ysm.swinging || ctrl.playing_extra_animation || (" + GUN_HOLD_COND + ")"
+    "v.wheel || !v.awake || !ctrl.idle || ysm.swinging || ctrl.playing_extra_animation || (" + GUN_HOLD_COND + ")"
 )
+# 末日铃兰持枪 / 持枪奔跑：轮盘播放期间让位
+AZ_RUN_COND = f"({AZ_GUN_COND}) && q.is_sprinting && !v.wheel"
+AZ_HOLD_COND = f"({AZ_GUN_COND}) && !v.wheel"
+AZ_LEAVE_COND = f"!({AZ_GUN_COND}) || v.wheel"
+# 轮盘槽位名。YSM 2.6.5 的轮盘（以及 extra_animation.N 快捷键、/ysm play <目标> extraN）固定播放
+# 「名字就叫 extraN」的动画，N = 槽位 0..7；模型自己没定义这个名字时，会去播 YSM 内置默认包里的同名
+# 原版动作（诹访大舞 / 挥手 / 拍手 / YES / NO / 耶 / 摆手 / 跳舞，按原版玩家骨骼做的，在这个模型上
+# 基本看不出动作，1~1.5s 就播完）。ysm.json 的 properties.extra_animation 与语言文件只管显示标题。
+# 另外 extra.animation.json 里不要用 water 这类内置动作名：内置包有同名的船 / 箭动作，会被覆盖掉。
+WHEEL_ANIMATIONS = tuple(
+    name for name in ANIM_DISPLAY if name not in {"walk", "run", "mine", "hammer"}
+)
+WHEEL_CLIP_NAMES = tuple(f"extra{index}" for index in range(len(WHEEL_ANIMATIONS)))
+WHEEL_TITLES_EN = {
+    "water": "Watering Can",
+    "sleep_in": "Eye Mask · Fall Asleep",
+    "sleep_breath": "Asleep · Breathing",
+    "idle_snack": "Idle · Tail Snack",
+    "idle_nap": "Idle · Tail Eye-Mask Nap",
+    "idle_book": "Idle · Reading",
+    "idle_whale": "Idle · Little Blue Whale",
+    "dance": "Dance · DeepSeek Duet",
+}
 # 睡觉入睡动画时长（秒）；超过后切到熟睡呼吸循环
 SLEEP_INTRO_SECONDS = 5.4
 # 一次性挥动动作时长（秒），按时间切回默认状态
 SWING_SECONDS = {"mine": 0.95, "chop": 0.85, "gather": 0.9}
-WHEEL_ANIMATIONS = tuple(
-    name for name in ANIM_DISPLAY if name not in {"walk", "run", "mine", "hammer"}
-)
 WHALE_TILE = (138, 4, 106, 104)
 WHALE_MESH_NAMES = {"小鲸鱼刺绣围裙", "蓝鲸弯尾", "鲸尾分叉鳍"}
 WHALE_UV_LIMIT = 2.0
@@ -2036,6 +2079,71 @@ GATHER_SWING_CONDITION = "ysm.swinging && ysm.swinging_arm == 0" + "".join(
     f" && !ctrl.swing('mainhand', '{item}')" for item in GATHER_SWING_EXCLUSIONS)
 
 
+def apply_awake_bridge(clips):
+    """控制器各状态动画挂上桥接骨骼：旋转恒为 0，副作用是每帧刷新 v.awake / v.wheel。"""
+    for name in BRIDGE_CLIPS:
+        clip = clips[name]
+        bones = clip.setdefault("bones", {})
+        assert AWAKE_BONE not in bones, f"{name} 已经动了 {AWAKE_BONE}，桥接骨骼必须没有任何动画用到"
+        bones[AWAKE_BONE] = {"rotation": list(BRIDGE_ROTATION)}
+
+
+def validate_awake_bridge(main_clips, other_docs, controller, bone_names):
+    """桥接骨骼只挂在控制器状态动画上，其余任何动画都不能碰它；条件必须用到桥接变量。"""
+    assert AWAKE_BONE in bone_names, f"模型缺少桥接骨骼 {AWAKE_BONE}"
+    expr = BRIDGE_ROTATION[2]
+    assert expr.count("(") == expr.count(")") and not expr.lstrip().startswith("+"), \
+        "桥接表达式括号不配对或以一元加号开头（Molang 会整条失效）"
+    assert expr.endswith("return 0;"), "桥接表达式必须返回 0，骨骼旋转保持不变"
+    assert "v.wheel = (ctrl.playing_extra_animation ? 1 : 0);" in expr, \
+        "轮盘标志必须直接跟随动画上下文的播放状态：播放期间为 1，播完归 0"
+    assert expr.count(";") == 3, "桥接表达式只能有 v.awake / v.wheel 两条赋值加 return"
+    states = controller["animation_controllers"]["player.post_swing"]["states"]
+    state_clips = {anim for state in states.values() for anim in state.get("animations", [])}
+    assert state_clips == set(BRIDGE_CLIPS), "桥接必须覆盖控制器的全部状态动画"
+    for name in state_clips:
+        assert main_clips[name]["bones"].get(AWAKE_BONE) == {"rotation": BRIDGE_ROTATION}, \
+            f"{name} 缺少桥接骨骼 {AWAKE_BONE}"
+    touched = [f"main:{name}" for name, clip in main_clips.items()
+               if name not in state_clips and AWAKE_BONE in clip.get("bones", {})]
+    for doc_name, doc in other_docs.items():
+        touched += [f"{doc_name}:{anim}" for anim, clip in doc["animations"].items()
+                    if AWAKE_BONE in clip.get("bones", {})]
+    assert not touched, f"桥接骨骼 {AWAKE_BONE} 不能被其他动画使用: {touched}"
+    transitions = states["default"]["transitions"]
+    assert transitions[2]["sleep_intro"] == SLEEP_IDLE_COND, "待机睡觉条件必须是 SLEEP_IDLE_COND"
+    assert SLEEP_IDLE_COND.startswith("!v.wheel && v.awake && ctrl.idle && !ysm.swinging"), \
+        "待机睡觉必须同时满足 没在播轮盘(!v.wheel)、动画上下文空闲（v.awake）与 ctrl.idle，且没在挥动"
+    assert "ctrl.playing_extra_animation" in SLEEP_IDLE_COND, "待机睡觉条件必须保留轮盘标志"
+    for state in ("sleep_intro", "sleeping"):
+        wakes = [entry["default"] for entry in states[state]["transitions"] if "default" in entry]
+        assert wakes and all(wake == SLEEP_WAKE_COND for wake in wakes), f"{state} 的醒来条件必须是 SLEEP_WAKE_COND"
+    assert SLEEP_WAKE_COND.startswith("v.wheel || !v.awake || !ctrl.idle || ysm.swinging"), \
+        "醒来条件必须以 轮盘播放中(v.wheel) / 不再空闲 / 挥动 开头"
+    assert transitions[0]["az_run"] == AZ_RUN_COND and transitions[1]["az_hold"] == AZ_HOLD_COND, \
+        "持枪奔跑 / 持枪条件必须是 AZ_RUN_COND / AZ_HOLD_COND"
+    for cond in (AZ_RUN_COND, AZ_HOLD_COND):
+        assert AZ_GUN_COND in cond and cond.endswith("!v.wheel"), "持枪条件必须在轮盘播放期间让位"
+    for state in ("az_run", "az_hold"):
+        assert all("v.wheel" in next(iter(entry.values())) for entry in states[state]["transitions"]), \
+            f"{state} 的离开条件必须包含轮盘标志 v.wheel"
+
+
+def validate_wheel_clips(extra_clips):
+    """轮盘只认 extraN 这个名字：8 段动作必须正好是 extra0..extra7，标题只用于显示。"""
+    assert len(WHEEL_CLIP_NAMES) == 8 and WHEEL_CLIP_NAMES == tuple(f"extra{i}" for i in range(8)), \
+        "YSM 轮盘固定 8 个槽位，动画名必须是 extra0..extra7"
+    assert tuple(extra_clips) == WHEEL_CLIP_NAMES, \
+        f"轮盘动画必须命名为 {WHEEL_CLIP_NAMES}: {tuple(extra_clips)}"
+    for clip_name, clip in extra_clips.items():
+        assert clip.get("bones"), f"{clip_name} 不能是空片段"
+    assert set(WHEEL_TITLES_EN) == set(WHEEL_ANIMATIONS), "英文轮盘标题与轮盘动画不对应"
+    titles = [ANIM_DISPLAY[name] for name in WHEEL_ANIMATIONS] + list(WHEEL_TITLES_EN.values())
+    for title in titles:
+        assert title and not title.startswith("#"), \
+            f"轮盘标题不能为空、也不能以 # 开头（会被当成子轮盘 / 配置入口）: {title!r}"
+
+
 def build_swing_controller():
     return {
         "format_version": "1.19.0",
@@ -2045,8 +2153,8 @@ def build_swing_controller():
                     "default": {
                         "animations": ["empty"],
                         "transitions": [
-                            {"az_run": f"({AZ_GUN_COND}) && q.is_sprinting"},
-                            {"az_hold": AZ_GUN_COND},
+                            {"az_run": AZ_RUN_COND},
+                            {"az_hold": AZ_HOLD_COND},
                             {"sleep_intro": SLEEP_IDLE_COND},
                             {"mine": MINE_SWING_CONDITION},
                             {"chop": CHOP_SWING_CONDITION},
@@ -2057,14 +2165,14 @@ def build_swing_controller():
                     "az_run": {
                         "animations": ["az_gun_run"],
                         "transitions": [
-                            {"default": f"!({AZ_GUN_COND})"},
-                            {"az_hold": f"!({AZ_GUN_COND}) || !q.is_sprinting"},
+                            {"default": AZ_LEAVE_COND},
+                            {"az_hold": f"{AZ_LEAVE_COND} || !q.is_sprinting"},
                         ],
                         "blend_transition": 0.15,
                     },
                     "az_hold": {
                         "animations": ["az_gun_hold"],
-                        "transitions": [{"default": f"!({AZ_GUN_COND})"}],
+                        "transitions": [{"default": AZ_LEAVE_COND}],
                         "blend_transition": 0.15,
                     },
                     # 待机：戴上眼罩就地睡觉（5.6s）→ 循环熟睡呼吸
@@ -2173,7 +2281,7 @@ def build_manifest(anims, height_scale):
             "render_layers_first": False,
             "free": True,
             "extra_animation": {
-                f"extra{index}": name for index, name in enumerate(WHEEL_ANIMATIONS)
+                f"extra{index}": ANIM_DISPLAY[name] for index, name in enumerate(WHEEL_ANIMATIONS)
             },
         },
         "files": {
@@ -2304,10 +2412,14 @@ def main():
     apply_skirt_wind(main_clips)
     # 耳朵时不时抖一下：所有主片段都带（idle / empty 是空片段，由控制器播放睡觉动作）
     apply_ear_twitch(main_clips)
+    # 轮盘播放期间不套用待机睡觉 / 持枪姿势：控制器状态动画挂桥接骨骼（v.awake / v.wheel）
+    apply_awake_bridge(main_clips)
+    # 轮盘只认 extraN 这个名字：8 段画师动作按槽位改名放进 extra.animation.json
     extra_clips = {
-        name: deepcopy(built[name])
-        for name in WHEEL_ANIMATIONS
+        clip_name: deepcopy(built[name])
+        for clip_name, name in zip(WHEEL_CLIP_NAMES, WHEEL_ANIMATIONS)
     }
+    validate_wheel_clips(extra_clips)
     main_anims = {"format_version": "1.8.0", "animations": main_clips}
     extra_anims = {"format_version": "1.8.0", "animations": extra_clips}
     validate_keyframes({**main_clips, **extra_clips})
@@ -2346,6 +2458,8 @@ def main():
         "单手枪械条目不能隐藏副手物品"
     tac_anim_bytes = json.dumps(tac_doc, ensure_ascii=False,
                                 separators=(",", ":")).encode("utf-8")
+    validate_awake_bridge(main_clips, {"extra": extra_anims, "arm": arm_doc, "tac": tac_doc},
+                          controller, bone_names)
     whale_records, other_records = [], []
     whale_faces = []
     for group_name, records in uv_diagnostics.items():
@@ -2385,7 +2499,7 @@ def main():
             for index, name in enumerate(WHEEL_ANIMATIONS)
         }, ensure_ascii=False, indent=2) + "\n"),
         ("lang/en_us.json", json.dumps({
-            f"properties.extra_animation.extra{index}": name
+            f"properties.extra_animation.extra{index}": WHEEL_TITLES_EN[name]
             for index, name in enumerate(WHEEL_ANIMATIONS)
         }, ensure_ascii=False, indent=2) + "\n"),
     ]

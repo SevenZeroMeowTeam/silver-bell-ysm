@@ -73,11 +73,26 @@ zip 根目录含十一个文件：`ysm.json`、`models/main.json`、`models/arm.
   逐根反解旋转。腿平放贴地、后脑勺贴地，裙摆像折扇一样从腰部平摊开盖在腿上并铺到两侧
   地面，头发 / 头纱从头侧散到地面，尾巴搭在身侧裙摆上；入睡的 2 秒按世界空间插值采样，
   途中布片末端贴地滑过去不穿地。
-- 轮盘（`extra_animation`）共 8 段：`water`、`sleep_in`、`sleep_breath`、
-  `idle_snack`、`idle_nap`、`idle_book`、`idle_whale`、`dance`，仅手动从轮盘选择。
-  清单使用 `extra0..extra7` 键映射动画名，`lang/zh_cn.json` 与 `lang/en_us.json`
-  提供 `properties.extra_animation.extraN` 中文/英文显示名。移动键按下时 YSM 会停止
-  轮盘动作并回到走/跑状态动画（Alt+L 可锁定轮盘动画）。
+- **轮盘（`extra.animation.json`）共 8 段，只手动从 Z 轮盘选择**：按 YSM 的轮盘规则命名为
+  `extra0` 浇水、`extra1` 戴眼罩入睡、`extra2` 熟睡呼吸、`extra3` 尾巴掏零食、
+  `extra4` 眼罩小憩、`extra5` 手持 Z 字书、`extra6` 尾巴放收迷你蓝鲸、`extra7` 舞蹈
+  （生成器里 `WHEEL_ANIMATIONS` → `WHEEL_CLIP_NAMES`，内容仍是 bbmodel 里画师的
+  `water` / `sleep_in` / `sleep_breath` / `idle_snack` / `idle_nap` / `idle_book` /
+  `idle_whale` / `dance`）。`ysm.json` 的 `properties.extra_animation` 与
+  `lang/zh_cn.json` / `en_us.json` 只提供 `properties.extra_animation.extraN` 显示名。
+  移动键按下时 YSM 会停止轮盘动作并回到走/跑状态动画（Alt+L 或轮盘中央按钮可锁定）。
+- **轮盘播放期间系统动作让位**（桥接变量 `v.awake` / `v.wheel`：`AWAKE_BONE`、`BRIDGE_EXPR`、
+  `apply_awake_bridge` / `validate_awake_bridge`）：YSM 2.6.5 实测控制器条件里的
+  `ctrl.playing_extra_animation` 恒为 false，拦不住轮盘；动画里（骨骼表达式）却读得到。
+  动画里的 Molang 不能直接给控制器传值，但骨骼表达式支持复合表达式的副作用：控制器各状态
+  动画（`empty` / `sleep_intro_anim` / `sleep_breath_loop` / `az_gun_hold` / `az_gun_run` /
+  三个挥动动作）都挂上一根没有任何动画用到的骨骼 `裙褶_00`，
+  `rotation = [0, 0, "v.awake = ctrl.idle; v.wheel = (ctrl.playing_extra_animation ? 1 : 0); return 0;"]`
+  ——旋转恒为 0，每帧把动画上下文的播放状态写进变量。入睡条件 `!v.wheel && v.awake && …`、
+  醒来条件 `v.wheel || …`、持枪条件 `… && !v.wheel`：轮盘播放期间 `v.wheel = 1`，入睡不
+  触发、睡着的醒来、末日铃兰持枪姿势让位，画师的原动画完整播放；播完 `v.wheel` 归 0，
+  回到站立待机，空闲时照常重新入睡、持枪姿势恢复。桥接骨骼不能被其它任何动画碰到
+  （否则会被覆盖）；Molang 复合表达式开头不能是一元加号。
 - **手持 / 使用 / 挥动条件动作（`arm`）**：57 段，覆盖主手与副手 × 各物品分类
   （空手、剑、镐、斧、铲、锄、弓、弩、装填弩、盾、钓竿、长矛/骑枪、投掷药水、
   进食、饮用、望远镜）以及 `$minecraft:mace` 等精确物品；YSM 按物品类别自动选择，
@@ -106,11 +121,11 @@ apply_skirt_flare → apply_vanilla_arm_rest → move_hand_cubes_to_hands`；动
 ## 产物
 | 文件 | 内容 |
 |---|---|
-| `silver_bell/ysm.json` | spec 2 清单：`height_scale`/`width_scale` 0.84、`extra_animation` 的 `extra0..extra7` → 轮盘动画名；`files.player.animation` = main / extra / arm / tac |
+| `silver_bell/ysm.json` | spec 2 清单：`height_scale`/`width_scale` 0.84、`properties.extra_animation` 的 `extra0..extra7` → 轮盘显示名（只是标题，不是动画引用）；`files.player.animation` = main / extra / arm / tac |
 | `silver_bell/models/main.json` | `geometry.silver_bell`，128 骨（YSM 默认骨架 + 8 个传力空骨 + 副手空骨 `LeftItemAnchor`）；手臂静止旋转与 YSM 默认模型相同（[0, 0, ∓18]）；839 个原方块 + 8784 个网格烘焙块；银镐已拆出主模型；手部方块挂在 `Left/RightHand` 而非定位骨上 |
 | `silver_bell/models/arm.json` | YSM 第一人称专用手臂，6 骨（`LeftArm`/`LeftForeArm`/`LeftHandLocator` 与右侧），手部方块挂在 `Left/RightForeArm` 上 |
 | `silver_bell/animations/main.animation.json` | 13 段：`walk` / `run` / `jump` / `fly`（含裙摆风摆，`jump`/`fly` 来自 `tools/ysm_actions.json`）、一次性挥动 `mine` / `chop` / `gather`、待机睡觉 `sleep_intro_anim` / `sleep_breath_loop`、末日铃兰持枪 `az_gun_hold` / `az_gun_run`，以及空片段 `idle` / `empty` |
-| `silver_bell/animations/extra.animation.json` | 8 段轮盘动作（water/sleep_in/sleep_breath/idle_snack/idle_nap/idle_book/idle_whale/dance） |
+| `silver_bell/animations/extra.animation.json` | 8 段轮盘动作，命名为 `extra0..extra7`（浇水 / 戴眼罩入睡 / 熟睡呼吸 / 尾巴掏零食 / 眼罩小憩 / 手持 Z 字书 / 尾巴放收迷你蓝鲸 / 舞蹈） |
 | `silver_bell/animations/arm.animation.json` | YSM 内置默认模型（CC0）的 57 段手持条件动作（含 `swing:sword` 等挥剑动作），原样放入 |
 | `silver_bell/animations/tac.animation.json` | YSM 内置默认模型（CC0）的 64 段枪械条件动作；其中 45 段双手持枪条目带 `LeftItemAnchor` 缩放 0，其余原样 |
 | `silver_bell/controller/main.animation_controllers.json` | `player.post_swing`：末日铃兰枪械 → az_hold / az_run（持枪奔跑）；静止 → sleep_intro → sleeping；镐 → mine、斧 → chop、其余挥动 → gather（排除内置 swing 已接管的分类） |
@@ -237,6 +252,19 @@ apply_skirt_flare → apply_vanilla_arm_rest → move_hand_cubes_to_hands`；动
   `<实例>/config/yes_steve_model/export/<模型ID>.ysm`，文件头明文（名称 / 许可证 / 各源文件
   SHA-256 / 导出时间 / 随机数），正文加密。放进 `custom/` 目录即可加载，但**模型 ID 变成
   `<模型ID>.ysm`**（`silver_bell.zip.ysm`），授权名单 / 预设里引用的 ID 都要跟着改。
+- **轮盘只认 `extraN` 这个名字**（2026-12-23 反编译 + 实机确认）：YSM 2.6.5 的轮盘、
+  `extra_animation.N` 快捷键和 `/ysm animation play … extraN` 都是按名字 `extraN` 去找动画
+  （N = 槽位 0..7），客户端找不到就去播内置默认包（jar 内 `builtin/default/animations/
+  extra.animation.json`）里的同名原版动作：诹访大舞 / 挥手 / 拍手 / YES / NO / 耶 / 摆手 /
+  跳舞，按原版玩家骨骼做的，1~1.5s 播完。命令形式是 `/ysm play <目标> <动画名>`（不是
+  `/ysm animation play`；`stop` 表示停止）。`properties.extra_animation` 的值只是显示标题
+  （空字符串隐藏该槽，`#xxx` 开头是子轮盘 / 配置入口），不是动画引用。之前 8 段用画师动画的
+  自由命名，轮盘播的一直是内置原版动作（`extra4` = 1.5s 摇头），被误判成「轮盘动画 1.5s 就被
+  打断」排查了很久。`validate_wheel_clips` 现在锁定 8 段必须正好是 `extra0..extra7`。
+  另外 `extra.animation.json` 里别用 `water` 这种名字：内置默认包有同名的船 / 箭动作，会被
+  本包覆盖掉。
+- 轮盘点选后界面自己关闭，但 `mouseClicked` 返回 false，同一次左键会漏给原版的攻击
+  （挥一下手）；自动化测试时视角要朝天空或空处，别对着方块 / 实体点。
 - 本模型不含 hurt/death/ride 等专用剪辑。
 - 跳舞动画里有一个 `effects` animator 不对应任何骨骼，转换器会跳过并打印警告，属正常。
 
@@ -247,7 +275,9 @@ apply_skirt_flare → apply_vanilla_arm_rest → move_hand_cubes_to_hands`；动
   动画骨骼引用存在（允许动画引用已拆出的 `银镐`）、`approx/fit/uv_dev` 上限、
   鲸鱼网格（`小鲸鱼刺绣围裙` / `蓝鲸弯尾` / `鲸尾分叉鳍`）专属 UV ≤2px、
   全部鲸体方块厚度 = `WHALE_THICKNESS`、鲸鱼缩放峰值上限、控制器状态/条件
-  （持枪 → 睡觉 → 挖矿 → 砍树 → 收集顺序与条件）、手写动作首尾归零（循环动作首尾一致）、
+  （持枪 → 睡觉 → 挖矿 → 砍树 → 收集顺序与条件）、轮盘 8 段必须正好是 `extra0..extra7`
+  且标题非空 / 不以 `#` 开头（`validate_wheel_clips`）、桥接骨骼只挂在控制器状态动画上、
+  桥接表达式与各条件使用 `v.awake` / `v.wheel`（`validate_awake_bridge`）、手写动作首尾归零（循环动作首尾一致）、
   全部关键帧时间非负、三个睡姿片段的落定姿态与入睡全过程（见上）、全部自动状态
   （walk/run/jump/fly）逐帧裙摆净空 ≥0.1u、`tac` 里双手持枪条目隐藏 `LeftItemAnchor`
   而手枪持有/瞄准不隐藏、耳朵通道（除躺下过程外都是常量向量、Molang 字符白名单、开头不是
@@ -270,3 +300,10 @@ apply_skirt_flare → apply_vanilla_arm_rest → move_hand_cubes_to_hands`；动
   同物品同视角对照）：枪械 / 物品的画面位置完全一致，双手霰弹枪下左手都在护木上；空手时
   银铃的右臂比默认模型偏右约 80px（手臂骨架几何不同）。副手物品在第一人称的位置这一轮
   没验成（复验时用户回到了键盘前，测试中止、状态已复原）。
+- 2026-12-23 版本（轮盘动画改名 `extra0..extra7` + 轮盘播放期间系统动作让位）实机复验
+  （YSM 2.6.5 调试浮层 `/ysmclient debug @s` + `/ysmclient watch var v.wheel` / `watch state
+  player.cap` / `player.post_swing`，逐帧截图）：① 入睡中轮盘点小憩 → `Coded -> extra4`、
+  `v.wheel = 1`、控制器 `default`，尾巴取眼罩 → 躺下小憩 9.9s 播满，播完 `v.wheel` 归 0 后
+  接回 `sleep_intro`；② 熟睡中点小憩 → 立刻 `default` 醒来播放，播完重新入睡；③ 轮盘点
+  舞蹈 → `Coded -> extra7` 连续 13s 以上（8s 循环），按 W 后立刻 `Coded`、主状态 `walk`；
+  ④ 持末日铃兰 AWM（`az_hold`）时触发小憩 → 播放期间 `default`，播完立刻回 `az_hold`。
