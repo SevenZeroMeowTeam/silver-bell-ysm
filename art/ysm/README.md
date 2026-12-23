@@ -253,7 +253,7 @@ apply_skirt_flare → apply_vanilla_arm_rest → move_hand_cubes_to_hands`；动
   SHA-256 / 导出时间 / 随机数），正文加密。放进 `custom/` 目录即可加载，但**模型 ID 变成
   `<模型ID>.ysm`**（`silver_bell.zip.ysm`），授权名单 / 预设里引用的 ID 都要跟着改。
 - **轮盘只认 `extraN` 这个名字**（2026-12-23 反编译 + 实机确认）：YSM 2.6.5 的轮盘、
-  `extra_animation.N` 快捷键和 `/ysm animation play … extraN` 都是按名字 `extraN` 去找动画
+  `extra_animation.N` 快捷键和 `/ysm play … extraN` 都是按名字 `extraN` 去找动画
   （N = 槽位 0..7），客户端找不到就去播内置默认包（jar 内 `builtin/default/animations/
   extra.animation.json`）里的同名原版动作：诹访大舞 / 挥手 / 拍手 / YES / NO / 耶 / 摆手 /
   跳舞，按原版玩家骨骼做的，1~1.5s 播完。命令形式是 `/ysm play <目标> <动画名>`（不是
@@ -299,7 +299,7 @@ apply_skirt_flare → apply_vanilla_arm_rest → move_hand_cubes_to_hands`；动
   抖 2 次，间隔与排期吻合，其余时间两耳像素级不动。第一人称（主手 6 个槽位与 YSM 默认模型
   同物品同视角对照）：枪械 / 物品的画面位置完全一致，双手霰弹枪下左手都在护木上；空手时
   银铃的右臂比默认模型偏右约 80px（手臂骨架几何不同）。副手物品在第一人称的位置这一轮
-  没验成（复验时用户回到了键盘前，测试中止、状态已复原）。
+  没验成，2026-12-23 补验通过（见下 ⑤）。
 - 2026-12-23 版本（轮盘动画改名 `extra0..extra7` + 轮盘播放期间系统动作让位）实机复验
   （YSM 2.6.5 调试浮层 `/ysmclient debug @s` + `/ysmclient watch var v.wheel` / `watch state
   player.cap` / `player.post_swing`，逐帧截图）：① 入睡中轮盘点小憩 → `Coded -> extra4`、
@@ -307,3 +307,13 @@ apply_skirt_flare → apply_vanilla_arm_rest → move_hand_cubes_to_hands`；动
   接回 `sleep_intro`；② 熟睡中点小憩 → 立刻 `default` 醒来播放，播完重新入睡；③ 轮盘点
   舞蹈 → `Coded -> extra7` 连续 13s 以上（8s 循环），按 W 后立刻 `Coded`、主状态 `walk`；
   ④ 持末日铃兰 AWM（`az_hold`）时触发小憩 → 播放期间 `default`，播完立刻回 `az_hold`。
+  ⑤ 第一人称副手物品（补验）：副手临时放原版火把（无 NBT），主手依次拿火龙果、RPK、AWM、
+  莫辛纳甘、温彻斯特 M1894、夕雾花、TaCZ 枪械，silver_bell 与 YSM 默认模型同视角对照。
+  主手是火龙果时副手火把逐像素同位（贴图色块边界逐行一致，有差异的像素全部来自 HUD 层
+  的遮挡）；主手是枪时两个模型都不画副手物品，双手持枪露出的左前臂位置一致；主手物品
+  的位置再次一致。复验手法上的坑：玩家 NBT 里副手是 `Inventory[{Slot:-106b}]`（不是
+  -40b）；F5 循环是第一人称 → 第三人称背面 → 正面，躺着的角色「头在画面远处」说明当前
+  是正面视角；第一人称副手物品在画面左下角、正被聊天栏挡住，要等聊天栏淡出（10s）后
+  直接按 F2 拍；本实例画面左下角还有一个跟随玩家模型与动作的伙伴形象（相机抬头 30°
+  仍停在原位，`@e[type=!minecraft:player,distance=..6]` 查不到），会挡住副手物品的上半截，
+  比对时只取没被挡住的行。
